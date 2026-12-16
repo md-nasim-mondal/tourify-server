@@ -1,19 +1,31 @@
 import { z } from "zod";
 
-const initiatePaymentValidation = z.object({
-  body: z.object({
-    bookingId: z.string({ error: "Booking ID is required" }),
-    amount: z.number({ error: "Amount is required" }).positive(),
-  }),
+const initiateStripeValidation = z.object({
+  body: z
+    .object({
+      bookingId: z.string().uuid("Valid bookingId is required"),
+    })
+    .strict(),
 });
 
-const paymentSuccessValidation = z.object({
-  query: z.object({
-    transactionId: z.string({ error: "Transaction ID is required" }),
-  }),
+const confirmStripeValidation = z.object({
+  body: z
+    .object({
+      sessionId: z.string().min(10, "Valid sessionId is required"),
+    })
+    .strict(),
+});
+
+const releasePayoutValidation = z.object({
+  body: z
+    .object({
+      paymentId: z.string().uuid("Valid paymentId is required"),
+    })
+    .strict(),
 });
 
 export const PaymentValidation = {
-  initiatePaymentValidation,
-  paymentSuccessValidation,
+  initiateStripeValidation,
+  confirmStripeValidation,
+  releasePayoutValidation,
 };

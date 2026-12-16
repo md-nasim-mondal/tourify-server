@@ -18,5 +18,7 @@ model Booking {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  @@index([touristId, status])
+  @@index([listingId, date, status])
   @@map("bookings")
 }

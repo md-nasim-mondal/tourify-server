@@ -38,3 +38,8 @@ enum ListingStatus {
   ACTIVE
   BLOCKED
 }
+
+enum VerificationTokenType {
+  EMAIL_VERIFY
+  PASSWORD_RESET
+}

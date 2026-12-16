@@ -92,19 +92,21 @@ const updateMyProfile = catchAsync(
   }
 );
 
-const updateUser = catchAsync(async (req: Request, res: Response) => {
-  const { id } = req.params;
-  if (!id) {
-    throw new Error("User ID is required");
+const updateUser = catchAsync(
+  async (req: Request & { user?: any }, res: Response) => {
+    const { id } = req.params;
+    if (!id) {
+      throw new Error("User ID is required");
+    }
+    const result = await UserService.updateUser(id, req, req.user as IAuthUser);
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: "User updated successfully!",
+      data: result,
+    });
   }
-  const result = await UserService.updateUser(id, req);
-  sendResponse(res, {
-    statusCode: httpStatus.OK,
-    success: true,
-    message: "User updated successfully!",
-    data: result,
-  });
-});
+);
 
 
 const changeUserStatus = catchAsync(
@@ -141,27 +143,37 @@ const changeUserRole = catchAsync(
   }
 );
 
-const softDeleteUser = catchAsync(async (req: Request, res: Response) => {
-  const { id } = req.params;
-  const result = await UserService.softDeleteUser(id as string);
-  sendResponse(res, {
-    statusCode: httpStatus.OK,
-    success: true,
-    message: "User soft deleted successfully!",
-    data: result,
-  });
-});
+const softDeleteUser = catchAsync(
+  async (req: Request & { user?: any }, res: Response) => {
+    const { id } = req.params;
+    const result = await UserService.softDeleteUser(
+      id as string,
+      req.user as IAuthUser
+    );
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: "User soft deleted successfully!",
+      data: result,
+    });
+  }
+);
 
-const hardDeleteUser = catchAsync(async (req: Request, res: Response) => {
-  const { id } = req.params;
-  const result = await UserService.hardDeleteUser(id as string);
-  sendResponse(res, {
-    statusCode: httpStatus.OK,
-    success: true,
-    message: "User hard deleted successfully!",
-    data: result,
-  });
-});
+const hardDeleteUser = catchAsync(
+  async (req: Request & { user?: any }, res: Response) => {
+    const { id } = req.params;
+    const result = await UserService.hardDeleteUser(
+      id as string,
+      req.user as IAuthUser
+    );
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: "User hard deleted successfully!",
+      data: result,
+    });
+  }
+);
 
 export const UserController = {
   createAdmin,

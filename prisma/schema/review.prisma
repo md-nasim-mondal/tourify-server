@@ -15,5 +15,7 @@ model Review {
 
   createdAt DateTime @default(now())
 
+  @@index([listingId])
+  @@index([touristId])
   @@map("reviews")
 }

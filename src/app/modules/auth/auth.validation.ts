@@ -1,44 +1,77 @@
 import { z } from "zod";
 
 const loginValidation = z.object({
-  body: z.object({
-    email: z.email({ error: "Email is required" }),
-    password: z.string({ error: "Password is required" }),
-  }),
+  body: z
+    .object({
+      email: z.string({ error: "Email is required" }).email(),
+      password: z.string({ error: "Password is required" }).min(1),
+    })
+    .strict(),
 });
 
 const registerValidation = z.object({
-  body: z.object({
-    name: z.string({ error: "Name is required" }),
-    email: z.string({ error: "Email is required" }).email(),
-    password: z.string({ error: "Password is required" }).min(6),
-    contactNo: z.string().optional(),
-    address: z.string().optional(),
-    role: z.enum(["TOURIST", "GUIDE"]).default("TOURIST"), // Ensure role is always provided or defaults
-    expertise: z.string().optional(), // Frontend sends comma-separated string
-    dailyRate: z.coerce.number().optional(), // Frontend sends number string
-    languagesSpoken: z.string().optional(), // Frontend sends comma-separated string
-    bio: z.string().optional(),
-  }),
+  body: z
+    .object({
+      name: z.string({ error: "Name is required" }).min(2).max(100),
+      email: z.string({ error: "Email is required" }).email(),
+      password: z.string({ error: "Password is required" }).min(6).max(100),
+      contactNo: z.string().max(30).optional(),
+      address: z.string().max(255).optional(),
+      role: z.enum(["TOURIST", "GUIDE"]).default("TOURIST"),
+      expertise: z.union([z.string(), z.array(z.string())]).optional(),
+      dailyRate: z.coerce.number().nonnegative().optional().nullable(),
+      languagesSpoken: z.union([z.string(), z.array(z.string())]).optional(),
+      bio: z.string().max(2000).optional(),
+    })
+    .strict(),
 });
 
 const refreshTokenValidation = z.object({
-  cookies: z.object({
-    refreshToken: z.string({ error: "Refresh token is required" }),
-  }),
+  cookies: z
+    .object({
+      refreshToken: z.string().optional(),
+    })
+    .optional(),
 });
 
 const changePasswordValidation = z.object({
-  body: z.object({
-    oldPassword: z.string({ error: "Old Password is required" }),
-    newPassword: z.string({ error: "New Password is required" }),
-  }),
+  body: z
+    .object({
+      oldPassword: z.string({ error: "Old Password is required" }).min(1),
+      newPassword: z
+        .string({ error: "New Password is required" })
+        .min(6)
+        .max(100),
+    })
+    .strict(),
 });
 
 const verifyEmailValidation = z.object({
-  body: z.object({
-    token: z.string({ error: "Verification token is required" }),
-  }),
+  body: z
+    .object({
+      token: z.string({ error: "Verification token is required" }).min(10),
+    })
+    .strict(),
+});
+
+const forgotPasswordValidation = z.object({
+  body: z
+    .object({
+      email: z.string({ error: "Email is required" }).email(),
+    })
+    .strict(),
+});
+
+const resetPasswordValidation = z.object({
+  body: z
+    .object({
+      password: z
+        .string({ error: "Password is required" })
+        .min(6)
+        .max(100),
+      token: z.string().min(10).optional(),
+    })
+    .strict(),
 });
 
 export const AuthValidation = {
@@ -47,4 +80,6 @@ export const AuthValidation = {
   refreshTokenValidation,
   changePasswordValidation,
   verifyEmailValidation,
+  forgotPasswordValidation,
+  resetPasswordValidation,
 };

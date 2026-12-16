@@ -7,6 +7,7 @@ model User {
   needPasswordChange Boolean    @default(false)
   status             UserStatus @default(ACTIVE)
   isVerified         Boolean    @default(false)
+  tokenVersion       Int        @default(0)
   photo              String?
   bio                String?
   contactNo          String?
@@ -28,6 +29,10 @@ model User {
   reviews            Review[]
   userBadges         UserBadge[]
   availabilities     Availability[]
+  refreshTokens      RefreshToken[]
+  verificationTokens VerificationToken[]
+  auditLogs          AuditLog[]
 
+  @@index([role, status])
   @@map("users")
 }

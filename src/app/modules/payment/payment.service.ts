@@ -5,14 +5,15 @@ import ApiError from "../../errors/ApiError";
 import Stripe from "stripe";
 import { fileUploader } from "../../../helpers/fileUploader";
 import PDFDocument from "pdfkit";
+import { IAuthUser } from "../../interfaces/common";
 
 // Initialize Stripe
 const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || "", {
   apiVersion: "2025-11-17.clover",
 });
 
-// 1. Initiate Payment with Stripe
-const initiateStripePayment = async (bookingId: string) => {
+// 1. Initiate Payment with Stripe (Owner Tourist only)
+const initiateStripePayment = async (bookingId: string, user: IAuthUser) => {
   const booking = await prisma.booking.findUnique({
     where: { id: bookingId },
     include: {
@@ -23,6 +24,13 @@ const initiateStripePayment = async (bookingId: string) => {
 
   if (!booking) {
     throw new ApiError(httpStatus.NOT_FOUND, "Booking not found!");
+  }
+
+  if (booking.touristId !== user?.id) {
+    throw new ApiError(
+      httpStatus.FORBIDDEN,
+      "You are not authorized to pay for this booking!"
+    );
   }
 
   if (booking.status === BookingStatus.CANCELLED) {
@@ -232,8 +240,8 @@ const initiateSSLCommerzPayment = async (bookingId: string) => {
   };
 };
 
-// 3. Confirm Stripe Payment (Webhook)
-const confirmStripePayment = async (sessionId: string) => {
+// 3. Confirm Stripe Payment (Webhook or Owner Tourist after Stripe Checkout)
+const confirmStripePayment = async (sessionId: string, user?: IAuthUser) => {
   const session = await stripe.checkout.sessions.retrieve(sessionId);
 
   if (session.payment_status !== "paid") {
@@ -247,37 +255,47 @@ const confirmStripePayment = async (sessionId: string) => {
         equals: sessionId,
       },
     },
+    include: { booking: { select: { touristId: true, status: true } } },
   });
 
   if (!payment) {
     throw new ApiError(httpStatus.NOT_FOUND, "Payment record not found!");
   }
 
-  // Update Payment Status
-  const updatedPayment = await prisma.payment.update({
-    where: { id: payment.id },
-    data: {
-      status: PaymentStatus.PAID,
-      paymentGatewayData: {
-        ...(payment.paymentGatewayData as any),
-        stripePaymentStatus: session.payment_status,
-        paidAt: new Date().toISOString(),
-      },
-    },
-  });
-
-  // Update Booking Status ONLY if it's PENDING
-  const booking = await prisma.booking.findUnique({
-    where: { id: payment.bookingId },
-    select: { status: true },
-  });
-
-  if (booking && booking.status === BookingStatus.PENDING) {
-    await prisma.booking.update({
-      where: { id: payment.bookingId },
-      data: { status: BookingStatus.CONFIRMED },
-    });
+  if (user && payment.booking.touristId !== user.id) {
+    throw new ApiError(
+      httpStatus.FORBIDDEN,
+      "You are not authorized to confirm this payment!"
+    );
   }
+
+  // Idempotency guard: already settled
+  if (payment.status === PaymentStatus.PAID) {
+    return payment;
+  }
+
+  const updatedPayment = await prisma.$transaction(async (tx) => {
+    const paid = await tx.payment.update({
+      where: { id: payment.id },
+      data: {
+        status: PaymentStatus.PAID,
+        paymentGatewayData: {
+          ...(payment.paymentGatewayData as any),
+          stripePaymentStatus: session.payment_status,
+          paidAt: new Date().toISOString(),
+        },
+      },
+    });
+
+    if (payment.booking.status === BookingStatus.PENDING) {
+      await tx.booking.update({
+        where: { id: payment.bookingId },
+        data: { status: BookingStatus.CONFIRMED },
+      });
+    }
+
+    return paid;
+  });
 
   // Generate and store receipt
   await generateAndStoreReceipt(updatedPayment.id);
@@ -374,8 +392,8 @@ const handleSSLCommerzWebhook = async (payload: any) => {
   return updatedPayment;
 };
 
-// 6. Get Payment Status
-const getPaymentStatus = async (paymentId: string) => {
+// 6. Get Payment Status (With IDOR authorization check)
+const getPaymentStatus = async (paymentId: string, user: IAuthUser) => {
   const payment = await prisma.payment.findUniqueOrThrow({
     where: { id: paymentId },
     include: {
@@ -384,6 +402,7 @@ const getPaymentStatus = async (paymentId: string) => {
           listing: {
             select: {
               title: true,
+              guideId: true,
               guide: {
                 select: {
                   name: true,
@@ -395,6 +414,18 @@ const getPaymentStatus = async (paymentId: string) => {
       },
     },
   });
+
+  const isTourist = payment.booking.touristId === user?.id;
+  const isGuide = payment.booking.listing.guideId === user?.id;
+  const isAdmin =
+    user?.role === UserRole.ADMIN || user?.role === UserRole.SUPER_ADMIN;
+
+  if (!isTourist && !isGuide && !isAdmin) {
+    throw new ApiError(
+      httpStatus.FORBIDDEN,
+      "You are not authorized to view this payment!"
+    );
+  }
 
   return payment;
 };
@@ -603,13 +634,17 @@ export const PaymentService = {
     const total = await prisma.payment.count({ where: whereConditions });
     return { meta: { page, limit, total }, data: result };
   },
-  async releaseGuidePayout(paymentId: string) {
+  async releaseGuidePayout(paymentId: string, currentUser?: IAuthUser) {
     const payment = await prisma.payment.findUniqueOrThrow({
       where: { id: paymentId },
       include: { booking: { include: { listing: true } } },
     });
     if (payment.status !== PaymentStatus.PAID) {
       throw new ApiError(httpStatus.BAD_REQUEST, "Payment not settled");
+    }
+    const existingGateway = (payment.paymentGatewayData as any) || {};
+    if (existingGateway.payoutReleasedAt) {
+      throw new ApiError(httpStatus.CONFLICT, "Payout already released");
     }
     const booking = payment.booking;
     if (booking.status !== BookingStatus.COMPLETED) {
@@ -618,17 +653,29 @@ export const PaymentService = {
     const platformFeeRate = 0.1;
     const payoutAmount =
       (payment.amount || booking.listing.price) * (1 - platformFeeRate);
-    const updated = await prisma.payment.update({
-      where: { id: paymentId },
-      data: {
-        paymentGatewayData: {
-          ...(payment.paymentGatewayData as any),
-          payoutReleasedAt: new Date().toISOString(),
-          payoutAmount,
-          guideId: booking.listing.guideId,
+
+    const [updated] = await prisma.$transaction([
+      prisma.payment.update({
+        where: { id: paymentId },
+        data: {
+          paymentGatewayData: {
+            ...existingGateway,
+            payoutReleasedAt: new Date().toISOString(),
+            payoutAmount,
+            guideId: booking.listing.guideId,
+          },
         },
-      },
-    });
+      }),
+      prisma.auditLog.create({
+        data: {
+          actorId: currentUser?.id ?? null,
+          action: "GUIDE_PAYOUT_RELEASED",
+          entityType: "Payment",
+          entityId: paymentId,
+          metadata: { payoutAmount, guideId: booking.listing.guideId },
+        },
+      }),
+    ]);
     return updated;
   },
   getGuidePayments,

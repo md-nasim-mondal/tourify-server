@@ -26,5 +26,8 @@ model Listing {
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
 
+  @@index([status, category])
+  @@index([guideId, status])
+  @@index([location])
   @@map("listings")
 }
