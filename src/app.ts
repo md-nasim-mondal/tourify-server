@@ -17,7 +17,12 @@ app.set("trust proxy", 1);
 app.use(helmet());
 
 const allowedOrigins = Array.from(
-  new Set(["http://localhost:3000", envVars.CLIENT_URL].filter(Boolean))
+  new Set(
+    [
+      ...(envVars.NODE_ENV !== "production" ? ["http://localhost:3000"] : []),
+      ...envVars.CLIENT_URL.split(",").map((u) => u.trim()),
+    ].filter(Boolean)
+  )
 );
 
 app.use(

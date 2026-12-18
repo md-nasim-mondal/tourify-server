@@ -39,6 +39,30 @@ const envSchema = z.object({
 
   ADMIN_EMAIL: z.string().email().default("admin@tourify.com"),
   ADMIN_PASSWORD: z.string().min(6).default("Admin@1234"),
+}).superRefine((data, ctx) => {
+  if (data.NODE_ENV === "production") {
+    if (data.ADMIN_PASSWORD === "Admin@1234") {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["ADMIN_PASSWORD"],
+        message: "ADMIN_PASSWORD must be changed from the default in production",
+      });
+    }
+    if (data.CLIENT_URL.includes("localhost")) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["CLIENT_URL"],
+        message: "CLIENT_URL must not point to localhost in production",
+      });
+    }
+    if (data.RESET_PASS_LINK.includes("localhost")) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["RESET_PASS_LINK"],
+        message: "RESET_PASS_LINK must not point to localhost in production",
+      });
+    }
+  }
 });
 
 const parsed = envSchema.safeParse(process.env);
