@@ -80,12 +80,11 @@ Vitest integration tests execute against a real PostgreSQL test database (`tests
 
 ## Local PostgreSQL & Demo Environment Notes
 
-- **Temporary PostgreSQL 16 Instance:** If running on the local `/tmp/tourify-pg/data` cluster on port `5433` (`/tmp/tourify-pg/run`), start and stop it safely with:
+- **Persistent PostgreSQL 16 Instance:** Runs on port `5433` with data stored under `/home/nasim/.local/share/tourify-pg/data` (socket `/home/nasim/.local/share/tourify-pg/run`). Start and stop it safely with:
   ```bash
-  /usr/lib/postgresql/16/bin/pg_ctl -D /tmp/tourify-pg/data -l /tmp/tourify-pg/pg.log -o "-k /tmp/tourify-pg/run -p 5433" start
-  /usr/lib/postgresql/16/bin/pg_ctl -D /tmp/tourify-pg/data stop
+  /usr/lib/postgresql/16/bin/pg_ctl -D /home/nasim/.local/share/tourify-pg/data -l /home/nasim/.local/share/tourify-pg/pg.log start
+  /usr/lib/postgresql/16/bin/pg_ctl -D /home/nasim/.local/share/tourify-pg/data stop
   ```
-  Note: `/tmp` is cleared on OS reboot; for persistent storage across reboots, initialize a data directory under your home directory or use Docker Compose.
 - **Offline Email Safety:** When `NODE_ENV=development`, Brevo email failures are logged to stderr without failing local demo flows; production mode keeps strict email delivery enforcement.
 - **Stripe Test-Mode Webhooks:** For live test-card checkout settlement locally, run:
   ```bash
