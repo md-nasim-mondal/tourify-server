@@ -2,7 +2,8 @@
 # exit on error
 set -o errexit
 
-npm install --include=dev
-npm run build
-npx prisma generate
-npx prisma migrate deploy
+corepack enable
+pnpm install --frozen-lockfile
+pnpm exec prisma generate
+pnpm run build
+pnpm exec prisma migrate deploy
