@@ -10,26 +10,38 @@ const emailSender = async (
     return true;
   }
 
-  await axios.post(
-    "https://api.brevo.com/v3/smtp/email",
-    {
-      sender: {
-        name: "Tourify Support",
-        email: envVars.brevo.FROM,
+  try {
+    await axios.post(
+      "https://api.brevo.com/v3/smtp/email",
+      {
+        sender: {
+          name: "Tourify Support",
+          email: envVars.brevo.FROM,
+        },
+        to: [{ email }],
+        subject,
+        htmlContent: html,
       },
-      to: [{ email }],
-      subject,
-      htmlContent: html,
-    },
-    {
-      headers: {
-        "api-key": envVars.brevo.API_KEY,
-        "content-type": "application/json",
-        accept: "application/json",
-      },
-      timeout: 10000,
+      {
+        headers: {
+          "api-key": envVars.brevo.API_KEY,
+          "content-type": "application/json",
+          accept: "application/json",
+        },
+        timeout: 10000,
+      }
+    );
+  } catch (err) {
+    if (envVars.NODE_ENV === "development") {
+      process.stderr.write(
+        `[DEV emailSender] Brevo delivery skipped: ${
+          err instanceof Error ? err.message : "unknown error"
+        }\n`
+      );
+      return true;
     }
-  );
+    throw err;
+  }
 
   return true;
 };

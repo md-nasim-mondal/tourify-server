@@ -77,3 +77,17 @@ npm test
 ```
 
 Vitest integration tests execute against a real PostgreSQL test database (`tests/milestone1.auth-security.test.ts`, `tests/milestone2.marketplace.test.ts`, `tests/milestone3.booking-payment.test.ts`, `tests/milestone4-5.dashboard-ai.test.ts`).
+
+## Local PostgreSQL & Demo Environment Notes
+
+- **Temporary PostgreSQL 16 Instance:** If running on the local `/tmp/tourify-pg/data` cluster on port `5433` (`/tmp/tourify-pg/run`), start and stop it safely with:
+  ```bash
+  /usr/lib/postgresql/16/bin/pg_ctl -D /tmp/tourify-pg/data -l /tmp/tourify-pg/pg.log -o "-k /tmp/tourify-pg/run -p 5433" start
+  /usr/lib/postgresql/16/bin/pg_ctl -D /tmp/tourify-pg/data stop
+  ```
+  Note: `/tmp` is cleared on OS reboot; for persistent storage across reboots, initialize a data directory under your home directory or use Docker Compose.
+- **Offline Email Safety:** When `NODE_ENV=development`, Brevo email failures are logged to stderr without failing local demo flows; production mode keeps strict email delivery enforcement.
+- **Stripe Test-Mode Webhooks:** For live test-card checkout settlement locally, run:
+  ```bash
+  stripe listen --forward-to localhost:5000/api/v1/payments/stripe/webhook
+  ```
