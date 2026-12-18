@@ -29,12 +29,11 @@ router.post(
 
 // Note: /stripe/webhook is mounted directly in app.ts BEFORE express.json()
 
-// Tourist confirms Stripe checkout session (verifies session via Stripe API + ownership)
-router.post(
-  "/stripe/confirm",
-  auth(UserRole.TOURIST),
-  validateRequest(PaymentValidation.confirmStripeValidation),
-  PaymentController.stripeConfirm
+// Read-only Stripe session verification (settled by Stripe webhook; never mutates payment state)
+router.get(
+  "/stripe/session/:sessionId",
+  auth(UserRole.TOURIST, UserRole.ADMIN, UserRole.SUPER_ADMIN),
+  PaymentController.getStripeSessionStatus
 );
 
 // Get Payment Status (Owner Tourist, Listing Guide, or Admin)
@@ -42,6 +41,14 @@ router.get(
   "/:paymentId/status",
   auth(UserRole.TOURIST, UserRole.ADMIN, UserRole.SUPER_ADMIN, UserRole.GUIDE),
   PaymentController.getPaymentStatus
+);
+
+// Admin refunds a paid booking
+router.post(
+  "/:paymentId/refund",
+  auth(UserRole.ADMIN, UserRole.SUPER_ADMIN),
+  validateRequest(PaymentValidation.refundPaymentValidation),
+  PaymentController.refundPayment
 );
 
 router.post(

@@ -1,18 +1,20 @@
 import { BookingStatus, PaymentStatus, UserRole } from "@prisma/client";
 import httpStatus from "http-status";
+import Stripe from "stripe";
+import PDFDocument from "pdfkit";
+import envVars from "../../../config/env";
+import { fileUploader } from "../../../helpers/fileUploader";
 import { prisma } from "../../../shared/prisma";
 import ApiError from "../../errors/ApiError";
-import Stripe from "stripe";
-import { fileUploader } from "../../../helpers/fileUploader";
-import PDFDocument from "pdfkit";
 import { IAuthUser } from "../../interfaces/common";
+import emailSender from "../../utils/emailSender";
 
-// Initialize Stripe
-const stripe = new Stripe(process.env.STRIPE_SECRET_KEY || "", {
-  apiVersion: "2025-11-17.clover",
-});
+const getStripeClient = () =>
+  new Stripe(envVars.STRIPE_SECRET_KEY || "sk_test_placeholder", {
+    apiVersion: "2025-11-17.clover",
+  });
 
-// 1. Initiate Payment with Stripe (Owner Tourist only)
+// 1. Initiate Payment with Stripe (Owner Tourist only, server-computed price)
 const initiateStripePayment = async (bookingId: string, user: IAuthUser) => {
   const booking = await prisma.booking.findUnique({
     where: { id: bookingId },
@@ -33,12 +35,16 @@ const initiateStripePayment = async (bookingId: string, user: IAuthUser) => {
     );
   }
 
-  if (booking.status === BookingStatus.CANCELLED) {
+  if (
+    booking.status === BookingStatus.CANCELLED ||
+    booking.status === BookingStatus.EXPIRED
+  ) {
     throw new ApiError(
       httpStatus.BAD_REQUEST,
-      "Cannot pay for a cancelled booking!"
+      `Cannot pay for a ${booking.status.toLowerCase()} booking!`
     );
   }
+
   if (
     booking.status !== BookingStatus.CONFIRMED &&
     booking.status !== BookingStatus.COMPLETED
@@ -49,7 +55,6 @@ const initiateStripePayment = async (bookingId: string, user: IAuthUser) => {
     );
   }
 
-  // Check if already paid
   const existingPayment = await prisma.payment.findUnique({
     where: { bookingId },
   });
@@ -58,10 +63,11 @@ const initiateStripePayment = async (bookingId: string, user: IAuthUser) => {
     throw new ApiError(httpStatus.BAD_REQUEST, "Booking is already paid!");
   }
 
+  const serverAmount =
+    booking.totalPrice || booking.listing.price * (booking.groupSize || 1);
   const transactionId = `STRIPE-${Date.now()}`;
 
-  // Create Stripe Checkout Session
-  const session = await stripe.checkout.sessions.create({
+  const session = await getStripeClient().checkout.sessions.create({
     payment_method_types: ["card"] as const,
     line_items: [
       {
@@ -77,16 +83,14 @@ const initiateStripePayment = async (bookingId: string, user: IAuthUser) => {
                   )
                 : [],
           },
-          unit_amount: Math.round(
-            (booking.totalPrice || booking.listing.price) * 100
-          ),
+          unit_amount: Math.round(serverAmount * 100),
         },
         quantity: 1,
       },
     ],
     mode: "payment",
-    success_url: `${process.env.CLIENT_URL}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
-    cancel_url: `${process.env.CLIENT_URL}/payment/cancel`,
+    success_url: `${envVars.CLIENT_URL}/payment/success?session_id={CHECKOUT_SESSION_ID}`,
+    cancel_url: `${envVars.CLIENT_URL}/payment/cancel`,
     metadata: {
       bookingId,
       touristId: booking.touristId,
@@ -94,36 +98,41 @@ const initiateStripePayment = async (bookingId: string, user: IAuthUser) => {
     },
   });
 
-  // Create or Update Payment Record
-  let payment;
-  if (existingPayment && existingPayment.status === PaymentStatus.PENDING) {
-    payment = await prisma.payment.update({
-      where: { id: existingPayment.id },
-      data: {
-        amount: booking.totalPrice || booking.listing.price,
-        transactionId,
-        paymentGatewayData: {
-          ...(existingPayment.paymentGatewayData as any),
+  const payment = existingPayment
+    ? await prisma.payment.update({
+        where: { id: existingPayment.id },
+        data: {
+          amount: serverAmount,
+          transactionId,
+          status: PaymentStatus.PENDING,
           stripeSessionId: session.id,
-          stripePaymentIntentId: session.payment_intent as string,
-          reinitiatedAt: new Date().toISOString(),
+          stripePaymentIntentId:
+            typeof session.payment_intent === "string"
+              ? session.payment_intent
+              : null,
+          paymentGatewayData: {
+            ...(existingPayment.paymentGatewayData as any),
+            stripeSessionId: session.id,
+            reinitiatedAt: new Date().toISOString(),
+          },
         },
-      },
-    });
-  } else {
-    payment = await prisma.payment.create({
-      data: {
-        bookingId,
-        amount: booking.totalPrice || booking.listing.price,
-        transactionId,
-        status: PaymentStatus.PENDING,
-        paymentGatewayData: {
+      })
+    : await prisma.payment.create({
+        data: {
+          bookingId,
+          amount: serverAmount,
+          transactionId,
+          status: PaymentStatus.PENDING,
           stripeSessionId: session.id,
-          stripePaymentIntentId: session.payment_intent as string,
+          stripePaymentIntentId:
+            typeof session.payment_intent === "string"
+              ? session.payment_intent
+              : null,
+          paymentGatewayData: {
+            stripeSessionId: session.id,
+          },
         },
-      },
-    });
-  }
+      });
 
   return {
     paymentId: payment.id,
@@ -134,265 +143,350 @@ const initiateStripePayment = async (bookingId: string, user: IAuthUser) => {
   };
 };
 
-// 2. Initiate Payment with SSLCommerz
-const initiateSSLCommerzPayment = async (bookingId: string) => {
-  const booking = await prisma.booking.findUnique({
-    where: { id: bookingId },
-    include: { listing: true },
+// 2. Handle Stripe Webhook Events (Idempotent via PaymentEvent.stripeEventId)
+const handleStripeWebhookEvent = async (event: Stripe.Event) => {
+  const existingEvent = await prisma.paymentEvent.findUnique({
+    where: { stripeEventId: event.id },
   });
 
-  if (!booking) {
-    throw new ApiError(httpStatus.NOT_FOUND, "Booking not found!");
+  if (existingEvent) {
+    return { idempotent: true, eventId: event.id };
   }
 
-  if (booking.status === BookingStatus.CANCELLED) {
-    throw new ApiError(
-      httpStatus.BAD_REQUEST,
-      "Cannot pay for a cancelled booking!"
-    );
-  }
-  if (
-    booking.status !== BookingStatus.CONFIRMED &&
-    booking.status !== BookingStatus.COMPLETED
-  ) {
-    throw new ApiError(
-      httpStatus.BAD_REQUEST,
-      "Booking must be accepted by the guide before payment"
-    );
-  }
+  if (event.type === "checkout.session.completed") {
+    const session = event.data.object as Stripe.Checkout.Session;
+    const paymentIntentId =
+      typeof session.payment_intent === "string"
+        ? session.payment_intent
+        : null;
 
-  // Check if already paid
-  const existingPayment = await prisma.payment.findUnique({
-    where: { bookingId },
-  });
-
-  if (existingPayment && existingPayment.status === PaymentStatus.PAID) {
-    throw new ApiError(httpStatus.BAD_REQUEST, "Booking is already paid!");
-  }
-
-  const transactionId = `SSL-${Date.now()}`;
-
-  // SSLCommerz Payment Data
-  const _sslData = {
-    store_id: process.env.SSL_STORE_ID || "testbox",
-    store_passwd: process.env.SSL_STORE_PASSWORD || "qwerty",
-    total_amount: booking.listing.price,
-    currency: "BDT",
-    tran_id: transactionId,
-    success_url: `${process.env.BACKEND_URL}/api/payments/sslcommerz-success`,
-    fail_url: `${process.env.BACKEND_URL}/api/payments/sslcommerz-fail`,
-    cancel_url: `${process.env.BACKEND_URL}/api/payments/sslcommerz-cancel`,
-    cus_name: "Customer Name",
-    cus_email: "customer@example.com",
-    cus_add1: "Dhaka",
-    cus_city: "Dhaka",
-    cus_country: "Bangladesh",
-    shipping_method: "NO",
-    product_name: booking.listing.title,
-    product_category: booking.listing.category || "Tour",
-    product_profile: "general",
-  };
-
-  // Create or Update Payment Record first
-  let payment;
-  if (existingPayment && existingPayment.status === PaymentStatus.PENDING) {
-    payment = await prisma.payment.update({
-      where: { id: existingPayment.id },
-      data: {
-        amount: booking.totalPrice || booking.listing.price,
-        transactionId,
-        paymentGatewayData: {
-          gateway: "SSLCommerz",
-          reinitiatedAt: new Date().toISOString(),
+    const settled = await prisma.$transaction(async (tx) => {
+      await tx.paymentEvent.create({
+        data: {
+          stripeEventId: event.id,
+          type: event.type,
+          payload: event.data.object as any,
         },
-      },
-    });
-  } else {
-    payment = await prisma.payment.create({
-      data: {
-        bookingId,
-        amount: booking.totalPrice || booking.listing.price,
-        transactionId,
-        status: PaymentStatus.PENDING,
-        paymentGatewayData: {
-          gateway: "SSLCommerz",
-          initiatedAt: new Date().toISOString(),
-        },
-      },
-    });
-  }
-
-  // In production, you would make API call to SSLCommerz
-  // const response = await axios.post("https://sandbox.sslcommerz.com/gwprocess/v4/api.php", sslData);
-
-  // For demo, return a mock URL
-  const paymentUrl =
-    process.env.NODE_ENV === "production"
-      ? `https://sandbox.sslcommerz.com/gwprocess/v4/api.php?tran_id=${transactionId}`
-      : `${process.env.CLIENT_URL}/payment/demo-success?paymentId=${payment.id}`;
-
-  return {
-    paymentId: payment.id,
-    transactionId,
-    amount: payment.amount,
-    paymentUrl,
-    message: "SSLCommerz payment initiated",
-  };
-};
-
-// 3. Confirm Stripe Payment (Webhook or Owner Tourist after Stripe Checkout)
-const confirmStripePayment = async (sessionId: string, user?: IAuthUser) => {
-  const session = await stripe.checkout.sessions.retrieve(sessionId);
-
-  if (session.payment_status !== "paid") {
-    throw new ApiError(httpStatus.BAD_REQUEST, "Payment not completed!");
-  }
-
-  const payment = await prisma.payment.findFirst({
-    where: {
-      paymentGatewayData: {
-        path: ["stripeSessionId"],
-        equals: sessionId,
-      },
-    },
-    include: { booking: { select: { touristId: true, status: true } } },
-  });
-
-  if (!payment) {
-    throw new ApiError(httpStatus.NOT_FOUND, "Payment record not found!");
-  }
-
-  if (user && payment.booking.touristId !== user.id) {
-    throw new ApiError(
-      httpStatus.FORBIDDEN,
-      "You are not authorized to confirm this payment!"
-    );
-  }
-
-  // Idempotency guard: already settled
-  if (payment.status === PaymentStatus.PAID) {
-    return payment;
-  }
-
-  const updatedPayment = await prisma.$transaction(async (tx) => {
-    const paid = await tx.payment.update({
-      where: { id: payment.id },
-      data: {
-        status: PaymentStatus.PAID,
-        paymentGatewayData: {
-          ...(payment.paymentGatewayData as any),
-          stripePaymentStatus: session.payment_status,
-          paidAt: new Date().toISOString(),
-        },
-      },
-    });
-
-    if (payment.booking.status === BookingStatus.PENDING) {
-      await tx.booking.update({
-        where: { id: payment.bookingId },
-        data: { status: BookingStatus.CONFIRMED },
       });
+
+      const payment = await tx.payment.findFirst({
+        where: {
+          OR: [
+            { stripeSessionId: session.id },
+            {
+              paymentGatewayData: {
+                path: ["stripeSessionId"],
+                equals: session.id,
+              },
+            },
+          ],
+        },
+        include: {
+          booking: {
+            include: {
+              tourist: { select: { name: true, email: true } },
+              listing: { select: { title: true } },
+            },
+          },
+        },
+      });
+
+      if (!payment) {
+        return null;
+      }
+
+      if (payment.status === PaymentStatus.PAID) {
+        return payment;
+      }
+
+      const paid = await tx.payment.update({
+        where: { id: payment.id },
+        data: {
+          status: PaymentStatus.PAID,
+          stripeSessionId: session.id,
+          stripePaymentIntentId: paymentIntentId,
+          paymentGatewayData: {
+            ...(payment.paymentGatewayData as any),
+            stripePaymentStatus: session.payment_status,
+            paidAt: new Date().toISOString(),
+          },
+        },
+        include: {
+          booking: {
+            include: {
+              tourist: { select: { name: true, email: true } },
+              listing: { select: { title: true } },
+            },
+          },
+        },
+      });
+
+      if (payment.booking.status === BookingStatus.PENDING) {
+        await tx.booking.update({
+          where: { id: payment.bookingId },
+          data: { status: BookingStatus.CONFIRMED, holdExpiresAt: null },
+        });
+      }
+
+      return paid;
+    });
+
+    if (settled) {
+      await generateAndStoreReceipt(settled.id).catch(() => null);
+      if (settled.booking?.tourist?.email) {
+        emailSender(
+          settled.booking.tourist.email,
+          `<p>Hi ${settled.booking.tourist.name}, your payment of <strong>$${settled.amount.toFixed(
+            2
+          )}</strong> for <strong>${settled.booking.listing.title}</strong> is confirmed.</p>`,
+          "Tourify - Payment Confirmed"
+        ).catch(() => {});
+      }
     }
 
-    return paid;
-  });
+    return { idempotent: false, eventId: event.id, settled: Boolean(settled) };
+  }
 
-  // Generate and store receipt
-  await generateAndStoreReceipt(updatedPayment.id);
+  if (event.type === "checkout.session.expired") {
+    const session = event.data.object as Stripe.Checkout.Session;
 
-  return updatedPayment;
-};
+    await prisma.$transaction(async (tx) => {
+      await tx.paymentEvent.create({
+        data: {
+          stripeEventId: event.id,
+          type: event.type,
+          payload: event.data.object as any,
+        },
+      });
 
-// 4. Confirm Payment (Manual for demo)
-const confirmPayment = async (paymentId: string) => {
-  const payment = await prisma.payment.findUniqueOrThrow({
-    where: { id: paymentId },
-  });
+      const payment = await tx.payment.findFirst({
+        where: { stripeSessionId: session.id },
+        include: { booking: { select: { id: true, status: true } } },
+      });
 
-  // Update Payment Status to PAID
-  const updatedPayment = await prisma.payment.update({
-    where: { id: paymentId },
+      if (payment && payment.status === PaymentStatus.PENDING) {
+        await tx.payment.update({
+          where: { id: payment.id },
+          data: { status: PaymentStatus.FAILED },
+        });
+        if (payment.booking.status === BookingStatus.PENDING) {
+          await tx.booking.update({
+            where: { id: payment.bookingId },
+            data: { status: BookingStatus.EXPIRED },
+          });
+        }
+      }
+    });
+
+    return { idempotent: false, eventId: event.id };
+  }
+
+  if (event.type === "payment_intent.payment_failed") {
+    const intent = event.data.object as Stripe.PaymentIntent;
+    await prisma.$transaction(async (tx) => {
+      await tx.paymentEvent.create({
+        data: {
+          stripeEventId: event.id,
+          type: event.type,
+          payload: event.data.object as any,
+        },
+      });
+
+      await tx.payment.updateMany({
+        where: {
+          stripePaymentIntentId: intent.id,
+          status: PaymentStatus.PENDING,
+        },
+        data: { status: PaymentStatus.FAILED },
+      });
+    });
+
+    return { idempotent: false, eventId: event.id };
+  }
+
+  if (event.type === "charge.refunded") {
+    const charge = event.data.object as Stripe.Charge;
+    const intentId =
+      typeof charge.payment_intent === "string" ? charge.payment_intent : null;
+
+    await prisma.$transaction(async (tx) => {
+      await tx.paymentEvent.create({
+        data: {
+          stripeEventId: event.id,
+          type: event.type,
+          payload: event.data.object as any,
+        },
+      });
+
+      if (intentId) {
+        const payment = await tx.payment.findUnique({
+          where: { stripePaymentIntentId: intentId },
+        });
+        if (payment && payment.status !== PaymentStatus.REFUNDED) {
+          await tx.payment.update({
+            where: { id: payment.id },
+            data: {
+              status: PaymentStatus.REFUNDED,
+              refundedAmount: (charge.amount_refunded || 0) / 100,
+              refundedAt: new Date(),
+            },
+          });
+          await tx.booking.update({
+            where: { id: payment.bookingId },
+            data: { status: BookingStatus.CANCELLED },
+          });
+        }
+      }
+    });
+
+    return { idempotent: false, eventId: event.id };
+  }
+
+  // Record unhandled event idempotently
+  await prisma.paymentEvent.create({
     data: {
-      status: PaymentStatus.PAID,
-      paymentGatewayData: {
-        ...(payment.paymentGatewayData as any),
-        confirmedAt: new Date().toISOString(),
-        confirmedBy: "MANUAL",
-      },
+      stripeEventId: event.id,
+      type: event.type,
     },
   });
 
-  // Update Booking Status ONLY if it's PENDING
-  const booking = await prisma.booking.findUnique({
-    where: { id: payment.bookingId },
-    select: { status: true },
-  });
-
-  if (booking && booking.status === BookingStatus.PENDING) {
-    await prisma.booking.update({
-      where: { id: payment.bookingId },
-      data: { status: BookingStatus.CONFIRMED },
-    });
-  }
-
-  // Generate and store receipt
-  await generateAndStoreReceipt(updatedPayment.id);
-
-  return updatedPayment;
+  return { idempotent: false, eventId: event.id };
 };
 
-// 5. SSLCommerz Webhook Handler
-const handleSSLCommerzWebhook = async (payload: any) => {
-  const { tran_id, status, val_id } = payload;
-
-  if (status !== "VALID") {
-    throw new ApiError(httpStatus.BAD_REQUEST, "Payment not valid!");
-  }
-
+// 3. Read-only Stripe Session Verification (Never marks payment PAID without webhook)
+const getStripeSessionStatus = async (sessionId: string, user: IAuthUser) => {
   const payment = await prisma.payment.findFirst({
-    where: { transactionId: tran_id },
+    where: {
+      OR: [
+        { stripeSessionId: sessionId },
+        {
+          paymentGatewayData: {
+            path: ["stripeSessionId"],
+            equals: sessionId,
+          },
+        },
+      ],
+    },
+    include: {
+      booking: {
+        select: {
+          id: true,
+          status: true,
+          touristId: true,
+          listing: { select: { title: true } },
+        },
+      },
+    },
   });
 
   if (!payment) {
-    throw new ApiError(httpStatus.NOT_FOUND, "Payment not found!");
+    throw new ApiError(httpStatus.NOT_FOUND, "Payment session not found!");
   }
 
-  // Verify with SSLCommerz (in production)
-  // const verifyResponse = await axios.get(`https://sandbox.sslcommerz.com/validator/api/validationserverAPI.php?val_id=${val_id}&store_id=${process.env.SSL_STORE_ID}&store_passwd=${process.env.SSL_STORE_PASSWORD}&format=json`);
+  const isAdmin =
+    user?.role === UserRole.ADMIN || user?.role === UserRole.SUPER_ADMIN;
+  if (payment.booking.touristId !== user?.id && !isAdmin) {
+    throw new ApiError(
+      httpStatus.FORBIDDEN,
+      "You are not authorized to view this payment session!"
+    );
+  }
 
-  // Update Payment
-  const updatedPayment = await prisma.payment.update({
-    where: { id: payment.id },
-    data: {
-      status: PaymentStatus.PAID,
-      paymentGatewayData: {
-        ...(payment.paymentGatewayData as any),
-        sslcommerzValId: val_id,
-        verifiedAt: new Date().toISOString(),
+  if (payment.status !== PaymentStatus.PAID) {
+    throw new ApiError(
+      httpStatus.BAD_REQUEST,
+      "Payment is not yet verified by Stripe webhook."
+    );
+  }
+
+  return payment;
+};
+
+// 4. Admin Refund Workflow
+const refundPayment = async (
+  paymentId: string,
+  reason: string | undefined,
+  currentUser: IAuthUser
+) => {
+  const payment = await prisma.payment.findUniqueOrThrow({
+    where: { id: paymentId },
+    include: {
+      booking: {
+        include: {
+          tourist: { select: { name: true, email: true } },
+          listing: { select: { title: true } },
+        },
       },
     },
   });
 
-  // Update Booking Status ONLY if it's PENDING
-  const booking = await prisma.booking.findUnique({
-    where: { id: payment.bookingId },
-    select: { status: true },
-  });
-
-  if (booking && booking.status === BookingStatus.PENDING) {
-    await prisma.booking.update({
-      where: { id: payment.bookingId },
-      data: { status: BookingStatus.CONFIRMED },
-    });
+  if (payment.status !== PaymentStatus.PAID) {
+    throw new ApiError(
+      httpStatus.BAD_REQUEST,
+      "Only settled PAID payments can be refunded!"
+    );
   }
 
-  // Generate and store receipt
-  await generateAndStoreReceipt(updatedPayment.id);
+  let stripeRefundId: string | null = null;
+  if (
+    payment.stripePaymentIntentId &&
+    envVars.STRIPE_SECRET_KEY &&
+    !envVars.STRIPE_SECRET_KEY.startsWith("sk_test_mock")
+  ) {
+    const refund = await getStripeClient().refunds.create({
+      payment_intent: payment.stripePaymentIntentId,
+      reason: "requested_by_customer",
+    });
+    stripeRefundId = refund.id;
+  }
 
-  return updatedPayment;
+  const [updated] = await prisma.$transaction([
+    prisma.payment.update({
+      where: { id: payment.id },
+      data: {
+        status: PaymentStatus.REFUNDED,
+        stripeRefundId,
+        refundedAmount: payment.amount,
+        refundedAt: new Date(),
+      },
+    }),
+    prisma.booking.update({
+      where: { id: payment.bookingId },
+      data: {
+        status: BookingStatus.CANCELLED,
+        cancelledBy: currentUser?.id ?? null,
+        cancellationReason: reason ?? "Refunded by administrator",
+      },
+    }),
+    prisma.auditLog.create({
+      data: {
+        actorId: currentUser?.id ?? null,
+        action: "PAYMENT_REFUNDED",
+        entityType: "Payment",
+        entityId: payment.id,
+        metadata: {
+          amount: payment.amount,
+          reason: reason ?? null,
+          stripeRefundId,
+        },
+      },
+    }),
+  ]);
+
+  if (payment.booking.tourist?.email) {
+    emailSender(
+      payment.booking.tourist.email,
+      `<p>Hi ${payment.booking.tourist.name}, a refund of <strong>$${payment.amount.toFixed(
+        2
+      )}</strong> for <strong>${payment.booking.listing.title}</strong> has been processed.</p>`,
+      "Tourify - Payment Refunded"
+    ).catch(() => {});
+  }
+
+  return updated;
 };
 
-// 6. Get Payment Status (With IDOR authorization check)
+// 5. Get Payment Status (With IDOR authorization check)
 const getPaymentStatus = async (paymentId: string, user: IAuthUser) => {
   const payment = await prisma.payment.findUniqueOrThrow({
     where: { id: paymentId },
@@ -403,11 +497,7 @@ const getPaymentStatus = async (paymentId: string, user: IAuthUser) => {
             select: {
               title: true,
               guideId: true,
-              guide: {
-                select: {
-                  name: true,
-                },
-              },
+              guide: { select: { name: true } },
             },
           },
         },
@@ -430,7 +520,6 @@ const getPaymentStatus = async (paymentId: string, user: IAuthUser) => {
   return payment;
 };
 
-// Compose receipt data and upload to Cloudinary, then store secure_url inside paymentGatewayData.receiptUrl
 const generateAndStoreReceipt = async (paymentId: string) => {
   const payment = await prisma.payment.findUniqueOrThrow({
     where: { id: paymentId },
@@ -438,21 +527,17 @@ const generateAndStoreReceipt = async (paymentId: string) => {
       booking: {
         include: {
           listing: {
-            select: { title: true, guideId: true, guide: { select: { name: true } } },
+            select: {
+              title: true,
+              guideId: true,
+              guide: { select: { name: true } },
+            },
           },
           tourist: { select: { name: true, email: true } },
         },
       },
     },
   });
-  const appName = "Tourify";
-  const appUrl = process.env.CLIENT_URL || "http://localhost:3000";
-  const paidAt =
-    typeof payment.paymentGatewayData === "object" &&
-    payment.paymentGatewayData !== null &&
-    "paidAt" in (payment.paymentGatewayData as any)
-      ? (payment.paymentGatewayData as any).paidAt
-      : new Date().toISOString();
 
   const doc = new PDFDocument({ size: "A4", margin: 50 });
   const chunks: Buffer[] = [];
@@ -461,36 +546,28 @@ const generateAndStoreReceipt = async (paymentId: string) => {
     doc.on("end", () => resolve(Buffer.concat(chunks)));
   });
 
-  doc.fillColor("#111827").fontSize(22).text(`${appName} Payment Receipt`, { align: "center" });
-  doc.moveDown(0.5);
-  doc.fillColor("#6b7280").fontSize(12).text(appUrl, { align: "center", link: appUrl, underline: true });
+  doc.fillColor("#111827").fontSize(22).text("Tourify Payment Receipt", {
+    align: "center",
+  });
   doc.moveDown(1.5);
-
-  doc.fillColor("#111827").fontSize(16).text("Booking & Payment Details");
-  doc.moveDown(0.5);
   doc.fontSize(12).fillColor("#374151");
   doc.text(`Payment ID: ${payment.id}`);
   doc.text(`Transaction ID: ${payment.transactionId}`);
   doc.text(`Status: ${payment.status}`);
   doc.text(`Amount: $${payment.amount.toFixed(2)}`);
-  doc.text(`Paid At: ${new Date(paidAt).toLocaleString()}`);
-  doc.moveDown(0.5);
-  doc.text(`Booking ID: ${payment.bookingId}`);
-  doc.text(`Booking Date: ${new Date((payment as any).booking?.date).toLocaleDateString()}`);
-  doc.text(`Tour: ${(payment as any).booking?.listing?.title}`);
-  doc.moveDown(0.5);
-
-  doc.fillColor("#111827").fontSize(16).text("Participants");
-  doc.moveDown(0.5);
-  doc.fontSize(12).fillColor("#374151");
-  doc.text(`Tourist: ${(payment as any).booking?.tourist?.name} (${(payment as any).booking?.tourist?.email})`);
-  doc.text(`Guide: ${(payment as any).booking?.listing?.guide?.name}`);
-  doc.moveDown(1);
-
-  doc.fillColor("#6b7280").fontSize(10).text("This receipt is generated by Tourify.", { align: "center" });
+  doc.text(`Tour: ${payment.booking?.listing?.title}`);
+  doc.text(`Tourist: ${payment.booking?.tourist?.name}`);
+  doc.text(`Guide: ${payment.booking?.listing?.guide?.name}`);
   doc.end();
 
   const buffer = await done;
+  if (
+    envVars.NODE_ENV === "test" ||
+    !envVars.cloudinary.CLOUDINARY_CLOUD_NAME
+  ) {
+    return null;
+  }
+
   const upload = await fileUploader.uploadBufferToCloudinary(
     buffer,
     `receipt-${payment.id}`,
@@ -509,17 +586,19 @@ const generateAndStoreReceipt = async (paymentId: string) => {
   return upload.secure_url;
 };
 
-// Return receipt URL with authorization checks
-const getReceiptUrl = async (paymentId: string, user: any) => {
+const getReceiptUrl = async (paymentId: string, user: IAuthUser) => {
   const payment = await prisma.payment.findUniqueOrThrow({
     where: { id: paymentId },
     include: { booking: { include: { listing: true } } },
   });
-  const touristOwns = payment.booking.touristId === user.id;
-  const guideOwns = payment.booking.listing.guideId === user.id;
-  const isAdmin = ["ADMIN", "SUPER_ADMIN"].includes(user.role);
+  const touristOwns = payment.booking.touristId === user?.id;
+  const guideOwns = payment.booking.listing.guideId === user?.id;
+  const isAdmin = ["ADMIN", "SUPER_ADMIN"].includes(user?.role || "");
   if (!touristOwns && !guideOwns && !isAdmin) {
-    throw new ApiError(httpStatus.FORBIDDEN, "Not authorized to access this receipt");
+    throw new ApiError(
+      httpStatus.FORBIDDEN,
+      "Not authorized to access this receipt"
+    );
   }
   let receiptUrl =
     typeof payment.paymentGatewayData === "object" &&
@@ -530,78 +609,68 @@ const getReceiptUrl = async (paymentId: string, user: any) => {
   if (!receiptUrl) {
     receiptUrl = await generateAndStoreReceipt(payment.id);
   }
+  if (!receiptUrl) {
+    throw new ApiError(
+      httpStatus.NOT_FOUND,
+      "Receipt URL is not available (Cloudinary not configured)"
+    );
+  }
   return receiptUrl;
 };
 
 const getGuidePayments = async (options: any, user: any) => {
-    const page = Number(options.page) || 1;
-    const limit = Number(options.limit) || 10;
-    const skip = (page - 1) * limit;
+  const page = Number(options.page) || 1;
+  const limit = Number(options.limit) || 10;
+  const skip = (page - 1) * limit;
 
-    const result = await prisma.payment.findMany({
-      where: {
-        booking: {
-          listing: {
-            guideId: user.id,
-          },
-        },
-        status: PaymentStatus.PAID,
-      },
-      skip,
-      take: limit,
-      orderBy: { createdAt: "desc" },
-      include: {
-        booking: {
-          include: {
-            listing: {
-              select: { title: true },
-            },
-            tourist: {
-              select: { name: true, email: true },
-            },
-          },
+  const result = await prisma.payment.findMany({
+    where: {
+      booking: { listing: { guideId: user.id } },
+      status: PaymentStatus.PAID,
+    },
+    skip,
+    take: limit,
+    orderBy: { createdAt: "desc" },
+    include: {
+      booking: {
+        include: {
+          listing: { select: { title: true } },
+          tourist: { select: { name: true, email: true } },
         },
       },
-    });
+    },
+  });
 
-    const total = await prisma.payment.count({
-      where: {
-        booking: {
-          listing: {
-            guideId: user.id,
-          },
-        },
-        status: PaymentStatus.PAID,
-      },
-    });
+  const total = await prisma.payment.count({
+    where: {
+      booking: { listing: { guideId: user.id } },
+      status: PaymentStatus.PAID,
+    },
+  });
 
-    const earningsAgg = await prisma.payment.aggregate({
-      _sum: { amount: true },
-      where: {
-        booking: {
-          listing: {
-            guideId: user.id,
-          },
-        },
-        status: PaymentStatus.PAID,
-      },
-    });
+  const earningsAgg = await prisma.payment.aggregate({
+    _sum: { amount: true },
+    where: {
+      booking: { listing: { guideId: user.id } },
+      status: PaymentStatus.PAID,
+    },
+  });
 
-    return {
-      meta: { page, limit, total },
-      data: result,
-      totalEarnings: earningsAgg._sum.amount || 0,
-    };
+  return {
+    meta: { page, limit, total },
+    data: result,
+    totalEarnings: earningsAgg._sum.amount || 0,
+  };
 };
 
 export const PaymentService = {
   initiateStripePayment,
-  initiateSSLCommerzPayment,
-  confirmStripePayment,
-  confirmPayment,
-  handleSSLCommerzWebhook,
+  handleStripeWebhookEvent,
+  getStripeSessionStatus,
+  refundPayment,
   getPaymentStatus,
   getReceiptUrl,
+  getGuidePayments,
   async getAllPayments(options: any, _user: any) {
     const page = Number(options.page) || 1;
     const limit = Number(options.limit) || 10;
@@ -610,7 +679,7 @@ export const PaymentService = {
     if (_user.role === UserRole.TOURIST) {
       whereConditions.booking = { touristId: _user.id };
     } else if (_user.role === UserRole.GUIDE) {
-      whereConditions.booking = { listing: { guideId: _user.id } }; // Although getGuidePayments exists, this makes getAllPayments robust
+      whereConditions.booking = { listing: { guideId: _user.id } };
     }
 
     const result = await prisma.payment.findMany({
@@ -621,12 +690,8 @@ export const PaymentService = {
       include: {
         booking: {
           include: {
-            listing: {
-              select: { title: true, guideId: true },
-            },
-            tourist: {
-              select: { name: true, email: true },
-            },
+            listing: { select: { title: true, guideId: true } },
+            tourist: { select: { name: true, email: true } },
           },
         },
       },
@@ -678,5 +743,4 @@ export const PaymentService = {
     ]);
     return updated;
   },
-  getGuidePayments,
 };

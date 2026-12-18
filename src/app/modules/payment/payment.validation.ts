@@ -8,14 +8,6 @@ const initiateStripeValidation = z.object({
     .strict(),
 });
 
-const confirmStripeValidation = z.object({
-  body: z
-    .object({
-      sessionId: z.string().min(10, "Valid sessionId is required"),
-    })
-    .strict(),
-});
-
 const releasePayoutValidation = z.object({
   body: z
     .object({
@@ -24,8 +16,16 @@ const releasePayoutValidation = z.object({
     .strict(),
 });
 
+const refundPaymentValidation = z.object({
+  body: z
+    .object({
+      reason: z.string().max(500).optional(),
+    })
+    .strict(),
+});
+
 export const PaymentValidation = {
   initiateStripeValidation,
-  confirmStripeValidation,
   releasePayoutValidation,
+  refundPaymentValidation,
 };

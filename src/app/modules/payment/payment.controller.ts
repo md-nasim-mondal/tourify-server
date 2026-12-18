@@ -47,18 +47,25 @@ const stripeWebhook = catchAsync(async (req: Request, res: Response) => {
     return res.status(400).send(`Webhook Error: ${err.message}`);
   }
 
-  switch (event.type) {
-    case "checkout.session.completed": {
-      const session = event.data.object as Stripe.Checkout.Session;
-      await PaymentService.confirmStripePayment(session.id);
-      break;
-    }
-    default:
-      break;
-  }
-
-  return res.status(200).json({ received: true });
+  const result = await PaymentService.handleStripeWebhookEvent(event);
+  return res.status(200).json({ received: true, ...result });
 });
+
+const getStripeSessionStatus = catchAsync(
+  async (req: Request & { user?: IAuthUser }, res: Response) => {
+    const { sessionId } = req.params;
+    const result = await PaymentService.getStripeSessionStatus(
+      sessionId as string,
+      req.user as IAuthUser
+    );
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: "Payment session status retrieved!",
+      data: result,
+    });
+  }
+);
 
 const getPaymentStatus = catchAsync(
   async (req: Request & { user?: IAuthUser }, res: Response) => {
@@ -76,17 +83,18 @@ const getPaymentStatus = catchAsync(
   }
 );
 
-const stripeConfirm = catchAsync(
+const refundPayment = catchAsync(
   async (req: Request & { user?: IAuthUser }, res: Response) => {
-    const { sessionId } = req.body as { sessionId: string };
-    const result = await PaymentService.confirmStripePayment(
-      sessionId,
+    const { paymentId } = req.params;
+    const result = await PaymentService.refundPayment(
+      paymentId as string,
+      req.body?.reason,
       req.user as IAuthUser
     );
     sendResponse(res, {
       statusCode: httpStatus.OK,
       success: true,
-      message: "Stripe payment confirmed successfully!",
+      message: "Payment refunded successfully!",
       data: result,
     });
   }
@@ -154,8 +162,9 @@ const getGuidePayments = catchAsync(
 export const PaymentController = {
   initiateStripePayment,
   stripeWebhook,
-  stripeConfirm,
+  getStripeSessionStatus,
   getAllPayments,
+  refundPayment,
   releasePayout,
   getPaymentStatus,
   getReceipt,

@@ -1,175 +1,217 @@
-import { BookingStatus, UserRole } from "@prisma/client";
+import { BookingStatus, ListingStatus, PaymentStatus, Prisma, UserRole } from "@prisma/client";
 import httpStatus from "http-status";
 import { IAuthUser } from "../../interfaces/common";
 import { prisma } from "../../../shared/prisma";
 import ApiError from "../../errors/ApiError";
 import { paginationHelper } from "../../../helpers/paginationHelper";
+import emailSender from "../../utils/emailSender";
 
-// 1. Create Booking (Only Tourist)
-const createBooking = async (payload: any, user: IAuthUser) => {
-  // Security Check: User must exist
-  if (!user) {
-    throw new ApiError(
-      httpStatus.UNAUTHORIZED,
-      "User not found or authorized!"
-    );
+const HOLD_TTL_MS = 15 * 60 * 1000; // 15 minutes
+
+/**
+ * Releases expired PENDING booking holds so their reserved capacity becomes available again.
+ */
+const releaseExpiredHolds = async (
+  tx: Prisma.TransactionClient | typeof prisma = prisma
+) => {
+  const result = await tx.booking.updateMany({
+    where: {
+      status: BookingStatus.PENDING,
+      holdExpiresAt: { lt: new Date() },
+      OR: [
+        { payment: { is: null } },
+        { payment: { status: { not: PaymentStatus.PAID } } },
+      ],
+    },
+    data: {
+      status: BookingStatus.EXPIRED,
+    },
+  });
+  return result.count;
+};
+
+// 1. Create Booking (Atomic transaction + row-level lock on listing)
+const createBooking = async (
+  payload: { listingId: string; date: string; groupSize?: number },
+  user: IAuthUser
+) => {
+  if (!user?.id) {
+    throw new ApiError(httpStatus.UNAUTHORIZED, "User not found or authorized!");
   }
 
-  // Validate payload
-  if (!payload.listingId || !payload.date) {
-    throw new ApiError(
-      httpStatus.BAD_REQUEST,
-      "listingId and date are required!"
-    );
-  }
-
-  const groupSize = payload.groupSize || 1;
-
-  // Validate groupSize
-  if (groupSize < 1 || !Number.isInteger(groupSize)) {
+  const groupSize = Number(payload.groupSize ?? 1);
+  if (!Number.isInteger(groupSize) || groupSize < 1) {
     throw new ApiError(
       httpStatus.BAD_REQUEST,
       "Group size must be a positive integer!"
     );
   }
 
-  // Check if listing exists
-  const listing = await prisma.listing.findUnique({
-    where: { id: payload.listingId },
-    include: { guide: true },
-  });
-
-  if (!listing) {
-    throw new ApiError(httpStatus.NOT_FOUND, "Listing not found!");
-  }
-
-  // Validate that maxGroupSize is defined
-  if (!listing.maxGroupSize) {
-    throw new ApiError(
-      httpStatus.BAD_REQUEST,
-      "Listing does not have a maximum group size defined!"
-    );
-  }
-
-  // Prevent Guide from booking their own listing
-  if (listing.guideId === user.id) {
-    throw new ApiError(
-      httpStatus.BAD_REQUEST,
-      "You cannot book your own listing!"
-    );
-  }
-
-  // Check if groupSize exceeds maxGroupSize
-  if (groupSize > listing.maxGroupSize) {
-    throw new ApiError(
-      httpStatus.BAD_REQUEST,
-      `Group size cannot exceed maximum of ${listing.maxGroupSize} people!`
-    );
-  }
-
   const bookingDate = new Date(payload.date);
-  
-  // 1. Enforce specific time constraints? 
-  // User requested "Date Only", so we relax the strict "start of hour" and "7-5" checks.
-  // We assume the date provided is the intended booking date.
+  if (isNaN(bookingDate.getTime())) {
+    throw new ApiError(httpStatus.BAD_REQUEST, "Invalid booking date!");
+  }
 
-  // 2. Check for capacity on THIS DAY (Start of Day to End of Day)
+  const todayStart = new Date();
+  todayStart.setHours(0, 0, 0, 0);
+  if (bookingDate < todayStart) {
+    throw new ApiError(
+      httpStatus.BAD_REQUEST,
+      "Booking date cannot be in the past!"
+    );
+  }
+
   const startOfDay = new Date(bookingDate);
   startOfDay.setHours(0, 0, 0, 0);
-  
   const endOfDay = new Date(bookingDate);
   endOfDay.setHours(23, 59, 59, 999);
 
-  const existingBookings = await prisma.booking.findMany({
-    where: {
-      listingId: payload.listingId,
-      date: {
-        gte: startOfDay,
-        lte: endOfDay,
-      },
-      status: { in: [BookingStatus.PENDING, BookingStatus.CONFIRMED] },
-    },
-  });
+  const createdBooking = await prisma.$transaction(
+    async (tx) => {
+      // Serialize concurrent capacity checks for the same listing
+      await tx.$executeRaw`SELECT id FROM listings WHERE id = ${payload.listingId} FOR UPDATE`;
 
-  // Calculate total group size for this DAY
-  const totalGroupSize =
-    existingBookings.reduce(
-      (sum, booking) => sum + (booking.groupSize || 1),
-      0
-    ) + groupSize;
+      const listing = await tx.listing.findUnique({
+        where: { id: payload.listingId },
+        include: { guide: { select: { id: true, name: true, email: true } } },
+      });
 
-  // Check if total group size exceeds maxGroupSize limit for the day
-  if (totalGroupSize > listing.maxGroupSize) {
-    throw new ApiError(
-      httpStatus.BAD_REQUEST,
-      `Not enough capacity for ${groupSize} people on this date. Available spots: ${
-        listing.maxGroupSize - (totalGroupSize - groupSize)
-      }!`
-    );
-  }
+      if (!listing) {
+        throw new ApiError(httpStatus.NOT_FOUND, "Listing not found!");
+      }
+      if (listing.status !== ListingStatus.ACTIVE) {
+        throw new ApiError(
+          httpStatus.BAD_REQUEST,
+          "This tour is currently unavailable for booking!"
+        );
+      }
+      if (!listing.maxGroupSize) {
+        throw new ApiError(
+          httpStatus.BAD_REQUEST,
+          "Listing does not have a maximum group size defined!"
+        );
+      }
+      if (listing.guideId === user.id) {
+        throw new ApiError(
+          httpStatus.BAD_REQUEST,
+          "You cannot book your own listing!"
+        );
+      }
+      if (groupSize > listing.maxGroupSize) {
+        throw new ApiError(
+          httpStatus.BAD_REQUEST,
+          `Group size cannot exceed maximum of ${listing.maxGroupSize} people!`
+        );
+      }
 
-  const totalPrice = listing.price * groupSize;
+      // Check if guide explicitly blocked this date in Availability
+      const blockedSlot = await tx.availability.findFirst({
+        where: {
+          guideId: listing.guideId,
+          date: { gte: startOfDay, lte: endOfDay },
+          isAvailable: false,
+        },
+        select: { id: true },
+      });
+      if (blockedSlot) {
+        throw new ApiError(
+          httpStatus.CONFLICT,
+          "The guide is unavailable on this date!"
+        );
+      }
 
-  const result = await prisma.booking.create({
-    data: {
-      listingId: payload.listingId,
-      touristId: user.id,
-      groupSize: groupSize,
-      date: bookingDate,
-      status: BookingStatus.PENDING,
-      totalPrice: totalPrice,
-    },
-    include: {
-      listing: {
-        include: {
-          guide: {
-            select: {
-              name: true,
-              email: true,
-              contactNo: true,
-            },
+      // Release stale holds before calculating remaining spots
+      await releaseExpiredHolds(tx);
+
+      const activeBookings = await tx.booking.findMany({
+        where: {
+          listingId: payload.listingId,
+          date: { gte: startOfDay, lte: endOfDay },
+          status: {
+            in: [
+              BookingStatus.PENDING,
+              BookingStatus.CONFIRMED,
+              BookingStatus.COMPLETED,
+            ],
           },
         },
-      },
-      tourist: {
-        select: {
-          name: true,
-          email: true,
-        },
-      },
-    },
-  });
+        select: { groupSize: true },
+      });
 
-  return result;
+      const alreadyBooked = activeBookings.reduce(
+        (sum, b) => sum + (b.groupSize || 1),
+        0
+      );
+      const remaining = listing.maxGroupSize - alreadyBooked;
+
+      if (groupSize > remaining) {
+        throw new ApiError(
+          httpStatus.CONFLICT,
+          `Not enough capacity for ${groupSize} people on this date. Available spots: ${Math.max(
+            0,
+            remaining
+          )}!`
+        );
+      }
+
+      const totalPrice = Number((listing.price * groupSize).toFixed(2));
+      const holdExpiresAt = new Date(Date.now() + HOLD_TTL_MS);
+
+      return tx.booking.create({
+        data: {
+          listingId: payload.listingId,
+          touristId: user.id,
+          groupSize,
+          date: bookingDate,
+          status: BookingStatus.PENDING,
+          totalPrice,
+          holdExpiresAt,
+        },
+        include: {
+          listing: {
+            include: {
+              guide: {
+                select: { name: true, email: true, contactNo: true },
+              },
+            },
+          },
+          tourist: {
+            select: { name: true, email: true },
+          },
+        },
+      });
+    },
+    { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted }
+  );
+
+  // Best-effort email notification to guide
+  if (createdBooking.listing.guide?.email) {
+    emailSender(
+      createdBooking.listing.guide.email,
+      `<p>Hi ${createdBooking.listing.guide.name}, you received a new booking request for <strong>${createdBooking.listing.title}</strong> (${groupSize} guests on ${bookingDate.toDateString()}).</p>`,
+      "Tourify - New Booking Request"
+    ).catch(() => {});
+  }
+
+  return createdBooking;
 };
 
 // 2. Get All Bookings (Filtered by Role)
 const getAllBookings = async (options: any, user: IAuthUser) => {
-  // Security Check: User must exist
-  if (!user) {
-    throw new ApiError(
-      httpStatus.UNAUTHORIZED,
-      "User not found or authorized!"
-    );
+  if (!user?.id) {
+    throw new ApiError(httpStatus.UNAUTHORIZED, "User not found or authorized!");
   }
+
+  await releaseExpiredHolds();
 
   const { page, limit, skip } = paginationHelper.calculatePagination(options);
-
   const andConditions: any[] = [];
 
-  // Role-based filtering
   if (user.role === UserRole.TOURIST) {
-    // Tourist sees only their bookings
     andConditions.push({ touristId: user.id });
   } else if (user.role === UserRole.GUIDE) {
-    // Guide sees bookings ONLY for their listings
-    andConditions.push({
-      listing: {
-        guideId: user.id,
-      },
-    });
+    andConditions.push({ listing: { guideId: user.id } });
   }
-  // Admin/Super Admin sees ALL bookings (No filter added)
 
   const whereConditions =
     andConditions.length > 0 ? { AND: andConditions } : {};
@@ -188,18 +230,11 @@ const getAllBookings = async (options: any, user: IAuthUser) => {
           title: true,
           price: true,
           images: true,
-          guide: {
-            select: { name: true, email: true },
-          },
+          guide: { select: { name: true, email: true } },
         },
       },
       tourist: {
-        select: {
-          name: true,
-          email: true,
-          contactNo: true, // Needed for Guide to contact Tourist
-          photo: true,
-        },
+        select: { name: true, email: true, contactNo: true, photo: true },
       },
       payment: true,
       review: { select: { id: true } },
@@ -208,34 +243,29 @@ const getAllBookings = async (options: any, user: IAuthUser) => {
 
   const total = await prisma.booking.count({ where: whereConditions });
 
-  const data = result.map((b: any) => ({
-    ...b,
-    alreadyReviewed: !!b.review,
-  }));
-
-  return { meta: { page, limit, total }, data };
+  return {
+    meta: { page, limit, total },
+    data: result.map((b: any) => ({ ...b, alreadyReviewed: !!b.review })),
+  };
 };
 
 // 3. Get Single Booking (With Authorization Check)
 const getSingleBooking = async (id: string, user: IAuthUser) => {
-  // Security Check: User must exist
-  if (!user) {
-    throw new ApiError(
-      httpStatus.UNAUTHORIZED,
-      "User not found or authorized!"
-    );
+  if (!user?.id) {
+    throw new ApiError(httpStatus.UNAUTHORIZED, "User not found or authorized!");
   }
 
   const result = await prisma.booking.findUniqueOrThrow({
     where: { id },
     include: {
       listing: true,
-      tourist: true,
+      tourist: {
+        select: { id: true, name: true, email: true, photo: true, contactNo: true },
+      },
       payment: true,
     },
   });
 
-  // Authorization Check: Only Admin, the Tourist who booked, or the Guide who owns the listing can view
   const isTourist = result.touristId === user.id;
   const isGuide = result.listing.guideId === user.id;
   const isAdmin =
@@ -251,153 +281,206 @@ const getSingleBooking = async (id: string, user: IAuthUser) => {
   return result;
 };
 
-// 4. Update Booking Status (Accept/Reject/Cancel)
+// 4. Update Booking Status (Accept/Decline/Cancel/Complete)
 const updateBookingStatus = async (
   id: string,
   status: BookingStatus,
-  user: IAuthUser
+  user: IAuthUser,
+  reason?: string
 ) => {
-  // Security Check: User must exist
-  if (!user) {
-    throw new ApiError(
-      httpStatus.UNAUTHORIZED,
-      "User not found or authorized!"
-    );
+  if (!user?.id) {
+    throw new ApiError(httpStatus.UNAUTHORIZED, "User not found or authorized!");
   }
 
-  const booking = await prisma.booking.findUniqueOrThrow({
-    where: { id },
-    include: { listing: true },
-  });
+  const updated = await prisma.$transaction(async (tx) => {
+    const booking = await tx.booking.findUniqueOrThrow({
+      where: { id },
+      include: {
+        listing: true,
+        payment: true,
+        tourist: { select: { name: true, email: true } },
+      },
+    });
 
-  // Prevent any changes after completion
-  if (booking.status === BookingStatus.COMPLETED) {
-    throw new ApiError(
-      httpStatus.BAD_REQUEST,
-      "Completed bookings cannot be updated"
-    );
-  }
-
-  // Authorization Logic
-  if (user.role === UserRole.GUIDE) {
-    // Guide can only update bookings for their listings
-    if (booking.listing.guideId !== user.id) {
+    if (
+      booking.status === BookingStatus.COMPLETED ||
+      booking.status === BookingStatus.EXPIRED
+    ) {
       throw new ApiError(
-        httpStatus.FORBIDDEN,
-        "You can only manage bookings for your own listings!"
+        httpStatus.BAD_REQUEST,
+        `Bookings in ${booking.status} status cannot be updated`
       );
     }
-    // Guide transition rules
-    if (status === BookingStatus.CONFIRMED) {
-      if (booking.status !== BookingStatus.PENDING) {
+
+    if (user.role === UserRole.GUIDE) {
+      if (booking.listing.guideId !== user.id) {
         throw new ApiError(
-          httpStatus.BAD_REQUEST,
-          "Only pending bookings can be accepted"
+          httpStatus.FORBIDDEN,
+          "You can only manage bookings for your own listings!"
         );
       }
+      if (status === BookingStatus.CONFIRMED) {
+        if (booking.status !== BookingStatus.PENDING) {
+          throw new ApiError(
+            httpStatus.BAD_REQUEST,
+            "Only pending bookings can be accepted"
+          );
+        }
 
-      // Check Capacity Before Confirming
-      const bookingDate = new Date(booking.date);
-      const startOfDay = new Date(bookingDate.setHours(0, 0, 0, 0));
-      const endOfDay = new Date(bookingDate.setHours(23, 59, 59, 999));
+        await tx.$executeRaw`SELECT id FROM listings WHERE id = ${booking.listingId} FOR UPDATE`;
 
-      const existingConfirmedBookings = await prisma.booking.findMany({
-        where: {
-          listingId: booking.listingId,
-          date: {
-            gte: startOfDay,
-            lte: endOfDay,
+        const startOfDay = new Date(booking.date);
+        startOfDay.setHours(0, 0, 0, 0);
+        const endOfDay = new Date(booking.date);
+        endOfDay.setHours(23, 59, 59, 999);
+
+        const confirmed = await tx.booking.findMany({
+          where: {
+            listingId: booking.listingId,
+            date: { gte: startOfDay, lte: endOfDay },
+            status: { in: [BookingStatus.CONFIRMED, BookingStatus.COMPLETED] },
           },
-          status: { in: [BookingStatus.CONFIRMED, BookingStatus.COMPLETED] },
-        },
-      });
+          select: { groupSize: true },
+        });
 
-      const currentConfirmedCount = existingConfirmedBookings.reduce(
-        (sum, b) => sum + (b.groupSize || 1),
-        0
-      );
+        const currentConfirmedCount = confirmed.reduce(
+          (sum, b) => sum + (b.groupSize || 1),
+          0
+        );
 
+        if (
+          currentConfirmedCount + (booking.groupSize || 1) >
+          (booking.listing.maxGroupSize || 0)
+        ) {
+          throw new ApiError(
+            httpStatus.CONFLICT,
+            `Cannot confirm! Capacity exceeded.`
+          );
+        }
+      } else if (status === BookingStatus.CANCELLED) {
+        if (booking.status !== BookingStatus.PENDING) {
+          throw new ApiError(
+            httpStatus.BAD_REQUEST,
+            "Only pending bookings can be declined"
+          );
+        }
+      } else if (status === BookingStatus.COMPLETED) {
+        if (booking.status !== BookingStatus.CONFIRMED) {
+          throw new ApiError(
+            httpStatus.BAD_REQUEST,
+            "Only confirmed bookings can be marked as completed"
+          );
+        }
+      }
+    } else if (user.role === UserRole.TOURIST) {
+      if (booking.touristId !== user.id) {
+        throw new ApiError(
+          httpStatus.FORBIDDEN,
+          "You can only manage your own bookings!"
+        );
+      }
+      if (status !== BookingStatus.CANCELLED) {
+        throw new ApiError(
+          httpStatus.BAD_REQUEST,
+          "Tourists can only cancel bookings!"
+        );
+      }
+      if (booking.payment?.status === PaymentStatus.PAID) {
+        throw new ApiError(
+          httpStatus.BAD_REQUEST,
+          "Paid bookings must be refunded by support/admin."
+        );
+      }
       if (
-        currentConfirmedCount + (booking.groupSize || 1) >
-        (booking.listing.maxGroupSize || 0)
+        booking.status !== BookingStatus.PENDING &&
+        booking.status !== BookingStatus.CONFIRMED
       ) {
         throw new ApiError(
           httpStatus.BAD_REQUEST,
-          `Cannot confirm! Capacity exceeded. Confirmed/Completed: ${currentConfirmedCount}, Max: ${booking.listing.maxGroupSize}, This Request: ${booking.groupSize}`
+          "Only pending or unpaid confirmed bookings can be cancelled"
         );
       }
+    } else if (
+      user.role === UserRole.ADMIN ||
+      user.role === UserRole.SUPER_ADMIN
+    ) {
+      await tx.auditLog.create({
+        data: {
+          actorId: user.id,
+          action: "BOOKING_STATUS_UPDATED",
+          entityType: "Booking",
+          entityId: id,
+          metadata: {
+            previousStatus: booking.status,
+            newStatus: status,
+            reason: reason ?? null,
+          },
+        },
+      });
     }
-    if (status === BookingStatus.CANCELLED) {
-      if (booking.status !== BookingStatus.PENDING) {
-        throw new ApiError(
-          httpStatus.BAD_REQUEST,
-          "Only pending bookings can be declined"
-        );
-      }
-    }
-    if (status === BookingStatus.COMPLETED) {
-      if (booking.status !== BookingStatus.CONFIRMED) {
-        throw new ApiError(
-          httpStatus.BAD_REQUEST,
-          "Only confirmed bookings can be marked as completed"
-        );
-      }
-    }
-  } else if (user.role === UserRole.TOURIST) {
-    // Tourist can only CANCEL their own booking if it's still PENDING
-    if (booking.touristId !== user.id) {
-      throw new ApiError(
-        httpStatus.FORBIDDEN,
-        "You can only manage your own bookings!"
-      );
-    }
-    if (status !== BookingStatus.CANCELLED) {
-      throw new ApiError(
-        httpStatus.BAD_REQUEST,
-        "Tourists can only Cancel bookings!"
-      );
-    }
-    if (booking.status !== BookingStatus.PENDING) {
-      throw new ApiError(
-        httpStatus.BAD_REQUEST,
-        "Only pending bookings can be cancelled by tourist"
-      );
-    }
-  }
 
-  const result = await prisma.booking.update({
-    where: { id },
-    data: { status },
+    const updatedBooking = await tx.booking.update({
+      where: { id },
+      data: {
+        status,
+        ...(status === BookingStatus.CANCELLED
+          ? {
+              cancelledBy: user.id,
+              cancellationReason: reason ?? null,
+            }
+          : {}),
+        ...(status === BookingStatus.CONFIRMED
+          ? { holdExpiresAt: null }
+          : {}),
+      },
+      include: {
+        listing: { select: { title: true } },
+        tourist: { select: { name: true, email: true } },
+      },
+    });
+
+    return updatedBooking;
   });
 
-  return result;
+  if (updated.tourist?.email) {
+    emailSender(
+      updated.tourist.email,
+      `<p>Hi ${updated.tourist.name}, your booking for <strong>${updated.listing.title}</strong> is now <strong>${updated.status}</strong>.</p>`,
+      `Tourify - Booking ${updated.status}`
+    ).catch(() => {});
+  }
+
+  return updated;
 };
 
 // 5. Get all unique booked dates for a specific guide
 const getBookingDatesByGuide = async (guideId: string) => {
+  await releaseExpiredHolds();
   const bookings = await prisma.booking.findMany({
     where: {
-      listing: {
-        guideId: guideId,
+      listing: { guideId },
+      status: {
+        in: [
+          BookingStatus.PENDING,
+          BookingStatus.CONFIRMED,
+          BookingStatus.COMPLETED,
+        ],
       },
-      status: { in: [BookingStatus.PENDING, BookingStatus.CONFIRMED, BookingStatus.COMPLETED] },
     },
-    select: {
-      date: true,
-    },
-    distinct: ["date"], // Get only unique dates
+    select: { date: true },
+    distinct: ["date"],
   });
 
   return bookings.map((booking) => booking.date);
 };
 
 // 6. Get Booked Slots for a Listing on a Specific Date
-// Useful for frontend to disable fully booked hourly slots
 const getBookedSlots = async (listingId: string, date: string) => {
-  // Get listing details to know maxGroupSize
+  await releaseExpiredHolds();
+
   const listing = await prisma.listing.findUnique({
     where: { id: listingId },
-    select: { maxGroupSize: true },
+    select: { maxGroupSize: true, guideId: true },
   });
 
   if (!listing) {
@@ -405,24 +488,44 @@ const getBookedSlots = async (listingId: string, date: string) => {
   }
 
   const queryDate = new Date(date);
-  const startOfDay = new Date(queryDate.setHours(0, 0, 0, 0));
-  const endOfDay = new Date(queryDate.setHours(23, 59, 59, 999));
+  const startOfDay = new Date(queryDate);
+  startOfDay.setHours(0, 0, 0, 0);
+  const endOfDay = new Date(queryDate);
+  endOfDay.setHours(23, 59, 59, 999);
+
+  const blocked = await prisma.availability.findFirst({
+    where: {
+      guideId: listing.guideId,
+      date: { gte: startOfDay, lte: endOfDay },
+      isAvailable: false,
+    },
+    select: { id: true },
+  });
+
+  if (blocked) {
+    return {
+      date: startOfDay,
+      totalBooked: listing.maxGroupSize || 0,
+      maxGroupSize: listing.maxGroupSize,
+      available: 0,
+    };
+  }
 
   const bookings = await prisma.booking.findMany({
     where: {
       listingId,
-      date: {
-        gte: startOfDay,
-        lte: endOfDay,
+      date: { gte: startOfDay, lte: endOfDay },
+      status: {
+        in: [
+          BookingStatus.PENDING,
+          BookingStatus.CONFIRMED,
+          BookingStatus.COMPLETED,
+        ],
       },
-      status: { in: [BookingStatus.PENDING, BookingStatus.CONFIRMED, BookingStatus.COMPLETED] },
     },
-    select: {
-      groupSize: true,
-    },
+    select: { groupSize: true },
   });
 
-  // Calculate total booked
   const totalBooked = bookings.reduce((sum, b) => sum + (b.groupSize || 1), 0);
   const available = Math.max(0, (listing.maxGroupSize || 0) - totalBooked);
 
@@ -435,6 +538,7 @@ const getBookedSlots = async (listingId: string, date: string) => {
 };
 
 export const BookingService = {
+  releaseExpiredHolds,
   createBooking,
   getAllBookings,
   getSingleBooking,
