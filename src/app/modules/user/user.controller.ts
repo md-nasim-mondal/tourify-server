@@ -175,12 +175,59 @@ const hardDeleteUser = catchAsync(
   }
 );
 
+const getPublicGuides = catchAsync(async (req: Request, res: Response) => {
+  const limit = Number(req.query.limit) || 12;
+  const result = await UserService.getPublicGuides(limit);
+  sendResponse(res, {
+    statusCode: httpStatus.OK,
+    success: true,
+    message: "Guides retrieved successfully!",
+    data: result,
+  });
+});
+
+const requestGuideVerification = catchAsync(
+  async (req: Request & { user?: any }, res: Response) => {
+    const result = await UserService.requestGuideVerification(
+      req.user as IAuthUser,
+      req.body.note
+    );
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: "Verification request submitted!",
+      data: result,
+    });
+  }
+);
+
+const verifyGuide = catchAsync(
+  async (req: Request & { user?: any }, res: Response) => {
+    const { id } = req.params;
+    const result = await UserService.verifyGuide(
+      id as string,
+      req.body.status,
+      req.body.note,
+      req.user as IAuthUser
+    );
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: "Guide verification status updated!",
+      data: result,
+    });
+  }
+);
+
 export const UserController = {
   createAdmin,
   createGuide,
   getAllUsers,
   getSingleUser,
   getPublicUser,
+  getPublicGuides,
+  requestGuideVerification,
+  verifyGuide,
   getMyProfile,
   updateMyProfile,
   updateUser,

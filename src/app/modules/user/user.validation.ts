@@ -54,6 +54,23 @@ const updateRoleValidation = z.object({
     .strict(),
 });
 
+const requestGuideVerificationValidation = z.object({
+  body: z
+    .object({
+      note: z.string().min(10).max(1000),
+    })
+    .strict(),
+});
+
+const verifyGuideValidation = z.object({
+  body: z
+    .object({
+      status: z.enum(["VERIFIED", "REJECTED"]),
+      note: z.string().max(1000).optional(),
+    })
+    .strict(),
+});
+
 const updateMyProfileValidation = z.object({
   body: z
     .object({
@@ -116,4 +133,6 @@ export const UserValidation = {
   updateRoleValidation,
   updateMyProfileValidation,
   updateUserValidation,
+  requestGuideVerificationValidation,
+  verifyGuideValidation,
 };

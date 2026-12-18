@@ -43,3 +43,10 @@ enum VerificationTokenType {
   EMAIL_VERIFY
   PASSWORD_RESET
 }
+
+enum GuideVerificationStatus {
+  UNVERIFIED
+  PENDING
+  VERIFIED
+  REJECTED
+}

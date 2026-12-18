@@ -17,6 +17,9 @@ const SAFE_USER_SELECT = {
   role: true,
   status: true,
   isVerified: true,
+  guideVerificationStatus: true,
+  guideVerificationNote: true,
+  verifiedAt: true,
   photo: true,
   bio: true,
   contactNo: true,
@@ -144,6 +147,7 @@ const getAllUsers = async (params: any, options: any) => {
       role: true,
       status: true,
       isVerified: true,
+      guideVerificationStatus: true,
       photo: true,
     },
   });
@@ -161,21 +165,182 @@ const getSingleUser = async (id: string) => {
   });
 };
 
-// Public user view (limited fields)
+// Public user view (limited fields + hosted active listings + received reviews)
 const getPublicUser = async (id: string) => {
-  return await prisma.user.findUniqueOrThrow({
+  const user = await prisma.user.findUniqueOrThrow({
     where: { id, status: UserStatus.ACTIVE },
     select: {
       id: true,
       name: true,
       photo: true,
       bio: true,
+      address: true,
       role: true,
       isVerified: true,
+      guideVerificationStatus: true,
       languagesSpoken: true,
       expertise: true,
+      dailyRate: true,
+      createdAt: true,
+      userBadges: {
+        include: {
+          badge: true,
+        },
+      },
+      listings: {
+        where: { status: "ACTIVE" },
+        orderBy: { createdAt: "desc" },
+        include: {
+          reviews: {
+            select: { rating: true },
+          },
+        },
+      },
     },
   });
+
+  const receivedReviews = await prisma.review.findMany({
+    where: { listing: { guideId: id } },
+    orderBy: { createdAt: "desc" },
+    take: 20,
+    include: {
+      tourist: { select: { id: true, name: true, photo: true } },
+      listing: { select: { id: true, title: true } },
+    },
+  });
+
+  const reviewAgg = await prisma.review.aggregate({
+    where: { listing: { guideId: id } },
+    _avg: { rating: true },
+    _count: { id: true },
+  });
+
+  const listingsWithRatings = user.listings.map((l) => {
+    const avg =
+      l.reviews.length > 0
+        ? Number(
+            (
+              l.reviews.reduce((s, r) => s + r.rating, 0) / l.reviews.length
+            ).toFixed(1)
+          )
+        : 0;
+    return {
+      ...l,
+      averageRating: avg,
+      totalReviews: l.reviews.length,
+    };
+  });
+
+  return {
+    ...user,
+    listings: listingsWithRatings,
+    receivedReviews,
+    averageRating: reviewAgg._avg.rating
+      ? Number(reviewAgg._avg.rating.toFixed(1))
+      : 0,
+    totalReviewsReceived: reviewAgg._count.id,
+  };
+};
+
+// Public: List active guides with real tour & review counts
+const getPublicGuides = async (limit = 12) => {
+  const guides = await prisma.user.findMany({
+    where: { role: UserRole.GUIDE, status: UserStatus.ACTIVE },
+    take: limit,
+    orderBy: [{ guideVerificationStatus: "desc" }, { createdAt: "desc" }],
+    select: {
+      id: true,
+      name: true,
+      photo: true,
+      bio: true,
+      address: true,
+      guideVerificationStatus: true,
+      expertise: true,
+      languagesSpoken: true,
+      dailyRate: true,
+      listings: {
+        where: { status: "ACTIVE" },
+        select: {
+          id: true,
+          reviews: { select: { rating: true } },
+        },
+      },
+    },
+  });
+
+  return guides.map((g) => {
+    const allRatings = g.listings.flatMap((l) => l.reviews.map((r) => r.rating));
+    const avgRating =
+      allRatings.length > 0
+        ? Number(
+            (allRatings.reduce((a, b) => a + b, 0) / allRatings.length).toFixed(1)
+          )
+        : 0;
+    return {
+      id: g.id,
+      name: g.name,
+      photo: g.photo,
+      bio: g.bio,
+      address: g.address,
+      guideVerificationStatus: g.guideVerificationStatus,
+      expertise: g.expertise,
+      languagesSpoken: g.languagesSpoken,
+      dailyRate: g.dailyRate,
+      toursCount: g.listings.length,
+      totalReviews: allRatings.length,
+      averageRating: avgRating,
+    };
+  });
+};
+
+const requestGuideVerification = async (user: IAuthUser, note: string) => {
+  if (!user?.id) throw new ApiError(httpStatus.UNAUTHORIZED, "Unauthorized!");
+  return prisma.user.update({
+    where: { id: user.id },
+    data: {
+      guideVerificationStatus: "PENDING",
+      guideVerificationNote: note,
+    },
+    select: SAFE_USER_SELECT,
+  });
+};
+
+const verifyGuide = async (
+  guideId: string,
+  status: "VERIFIED" | "REJECTED",
+  note: string | undefined,
+  currentUser: IAuthUser
+) => {
+  const guide = await prisma.user.findUniqueOrThrow({
+    where: { id: guideId },
+    select: { id: true, role: true },
+  });
+  if (guide.role !== UserRole.GUIDE) {
+    throw new ApiError(httpStatus.BAD_REQUEST, "User is not a guide!");
+  }
+
+  const [updated] = await prisma.$transaction([
+    prisma.user.update({
+      where: { id: guideId },
+      data: {
+        guideVerificationStatus: status,
+        guideVerificationNote: note ?? null,
+        verifiedAt: status === "VERIFIED" ? new Date() : null,
+      },
+      select: SAFE_USER_SELECT,
+    }),
+    prisma.auditLog.create({
+      data: {
+        actorId: currentUser?.id ?? null,
+        action: "GUIDE_VERIFICATION_UPDATED",
+        entityType: "User",
+        entityId: guideId,
+        metadata: { status, note: note ?? null },
+      },
+    }),
+  ]);
+
+  return updated;
 };
 
 // 5. Get My Profile
@@ -459,6 +624,9 @@ export const UserService = {
   getAllUsers,
   getSingleUser,
   getPublicUser,
+  getPublicGuides,
+  requestGuideVerification,
+  verifyGuide,
   getMyProfile,
   updateMyProfile,
   updateUser,

@@ -15,6 +15,7 @@
     "lint": "eslint src/**/*.ts",
     "fix": "eslint src/**/*.ts --fix",
     "seed": "ts-node-dev --respawn --transpile-only -r tsconfig-paths/register src/helpers/seed.ts",
+    "seed:demo": "ts-node-dev --transpile-only -r tsconfig-paths/register src/helpers/seedDemo.ts",
     "db:generate": "prisma generate --schema=./prisma/schema",
     "db:migrate": "prisma migrate --schema=./prisma/schema",
     "db:push": "prisma db push --schema=./prisma/schema",
