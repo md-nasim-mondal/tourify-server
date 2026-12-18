@@ -1,25 +1,35 @@
 import "dotenv/config";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "@prisma/client";
+import { Pool } from "pg";
 
-const adapter = new PrismaPg({
-  connectionString: process.env.DATABASE_URL!,
-});
+const rawUrl = process.env.DATABASE_URL!;
+const isLocalDb =
+  rawUrl.includes("localhost") ||
+  rawUrl.includes("127.0.0.1") ||
+  rawUrl.includes("host=/");
+
+let poolConfig: ConstructorParameters<typeof Pool>[0];
+if (isLocalDb) {
+  poolConfig = { connectionString: rawUrl };
+} else {
+  const parsed = new URL(rawUrl);
+  parsed.searchParams.delete("sslmode");
+  poolConfig = {
+    connectionString: parsed.toString(),
+    ssl: { rejectUnauthorized: false },
+  };
+}
+
+const pool = new Pool(poolConfig);
+const adapter = new PrismaPg(pool);
 
 export const prisma = new PrismaClient({
   adapter,
   log: [
     {
       emit: "event",
-      level: "query",
-    },
-    {
-      emit: "event",
       level: "error",
-    },
-    {
-      emit: "event",
-      level: "info",
     },
     {
       emit: "event",
@@ -27,25 +37,3 @@ export const prisma = new PrismaClient({
     },
   ],
 });
-
-// prisma.$on("query", (e) => {
-//   console.log("-------------------------------------------");
-//   console.log("Query: " + e.query);
-//   console.log("-------------------------------------------");
-//   console.log("Params: " + e.params);
-//   console.log("-------------------------------------------");
-//   console.log("Duration: " + e.duration + "ms");
-//   console.log("-------------------------------------------");
-// });
-
-// prisma.$on('warn', (e) => {
-//     console.log(e)
-// })
-
-// prisma.$on('info', (e) => {
-//     console.log(e)
-// })
-
-// prisma.$on('error', (e) => {
-//     console.log(e)
-// })
