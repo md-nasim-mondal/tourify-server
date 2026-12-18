@@ -32,10 +32,14 @@ const createListing = async (req: any, user: IAuthUser) => {
   }
 
   // Validate category
+  let categoriesArray: string[] = [];
   if (req.body.category) {
-    const categoriesArray = Array.isArray(req.body.category)
+    categoriesArray = Array.isArray(req.body.category)
       ? req.body.category
-      : [req.body.category];
+      : String(req.body.category)
+          .split(",")
+          .map((c) => c.trim())
+          .filter(Boolean);
 
     const invalidCategories = categoriesArray.filter(
       (cat: string) => !listingCategories.includes(cat)
@@ -47,7 +51,6 @@ const createListing = async (req: any, user: IAuthUser) => {
         `Invalid category(s): ${invalidCategories.join(", ")}`
       );
     }
-    // Join array to string for DB storage
     req.body.category = categoriesArray.join(", ");
   }
 
@@ -102,6 +105,7 @@ const createListing = async (req: any, user: IAuthUser) => {
         ? Number(req.body.maxGroupSize)
         : null,
       category: req.body.category,
+      categories: categoriesArray,
       languages: req.body.languages
         ? Array.isArray(req.body.languages)
           ? req.body.languages
@@ -138,6 +142,8 @@ const getAllListings = async (params: any, options: any) => {
     maxPrice,
     category,
     language,
+    location,
+    includeBlocked,
     page: _page,
     limit: _limit,
     sortBy: _sortBy,
@@ -146,6 +152,10 @@ const getAllListings = async (params: any, options: any) => {
   } = params;
 
   const andConditions: Prisma.ListingWhereInput[] = [];
+
+  if (includeBlocked !== "true") {
+    andConditions.push({ status: "ACTIVE" });
+  }
 
   // Search Logic
   if (searchTerm) {
@@ -164,9 +174,21 @@ const getAllListings = async (params: any, options: any) => {
     andConditions.push({ price: { lte: Number(maxPrice) } });
   }
 
-  // Category Filter
+  // Category Filter (matches normalized categories array OR legacy comma string)
   if (category) {
-    andConditions.push({ category: { equals: category } });
+    andConditions.push({
+      OR: [
+        { categories: { has: category } },
+        { category: { contains: category, mode: "insensitive" } },
+      ],
+    });
+  }
+
+  // Location Filter (case-insensitive partial match)
+  if (location) {
+    andConditions.push({
+      location: { contains: String(location), mode: "insensitive" },
+    });
   }
 
   // Language Filter
@@ -174,7 +196,7 @@ const getAllListings = async (params: any, options: any) => {
     andConditions.push({ languages: { has: language } });
   }
 
-  // Exact Match Filters (e.g., location)
+  // Exact Match Filters (e.g., guideId)
   if (Object.keys(filterData).length > 0) {
     andConditions.push({
       AND: Object.keys(filterData).map((key) => ({
@@ -263,6 +285,8 @@ const getMyCreateListings = async (
     maxPrice,
     category,
     language,
+    location,
+    includeBlocked,
     page: _page,
     limit: _limit,
     sortBy: _sortBy,
@@ -271,6 +295,10 @@ const getMyCreateListings = async (
   } = params;
 
   const andConditions: Prisma.ListingWhereInput[] = [];
+
+  if (includeBlocked !== "true") {
+    andConditions.push({ status: "ACTIVE" });
+  }
 
   // Search Logic
   if (searchTerm) {
@@ -289,9 +317,21 @@ const getMyCreateListings = async (
     andConditions.push({ price: { lte: Number(maxPrice) } });
   }
 
-  // Category Filter
+  // Category Filter (matches normalized categories array OR legacy comma string)
   if (category) {
-    andConditions.push({ category: { equals: category } });
+    andConditions.push({
+      OR: [
+        { categories: { has: category } },
+        { category: { contains: category, mode: "insensitive" } },
+      ],
+    });
+  }
+
+  // Location Filter (case-insensitive partial match)
+  if (location) {
+    andConditions.push({
+      location: { contains: String(location), mode: "insensitive" },
+    });
   }
 
   // Language Filter
@@ -299,7 +339,7 @@ const getMyCreateListings = async (
     andConditions.push({ languages: { has: language } });
   }
 
-  // Exact Match Filters (e.g., location)
+  // Exact Match Filters (e.g., guideId)
   if (Object.keys(filterData).length > 0) {
     andConditions.push({
       AND: Object.keys(filterData).map((key) => ({
@@ -396,10 +436,10 @@ const getSingleListing = async (id: string) => {
           contactNo: true,
           languagesSpoken: true,
           expertise: true,
+          guideVerificationStatus: true,
           _count: {
             select: {
               listings: true,
-              reviews: true,
             },
           },
         },
@@ -424,7 +464,7 @@ const getSingleListing = async (id: string) => {
     },
   });
 
-  // Calculate average rating
+  // Calculate average rating & guide's received reviews count
   const totalRating = result.reviews.reduce(
     (sum, review) => sum + review.rating,
     0
@@ -434,8 +474,19 @@ const getSingleListing = async (id: string) => {
       ? (totalRating / result.reviews.length).toFixed(1)
       : "0.0";
 
+  const guideReviewsCount = await prisma.review.count({
+    where: { listing: { guideId: result.guideId } },
+  });
+
   return {
     ...result,
+    guide: {
+      ...result.guide,
+      _count: {
+        ...result.guide._count,
+        reviews: guideReviewsCount,
+      },
+    },
     averageRating: parseFloat(averageRating),
     totalReviews: result.reviews.length,
   };
@@ -449,8 +500,12 @@ const updateListing = async (id: string, req: any, user: IAuthUser) => {
     throw new ApiError(httpStatus.FORBIDDEN, "Please signIn first!");
   }
 
-  // Ownership Check
-  if (listing.guideId !== user.id) {
+  // Ownership Check (Allow owner Guide or Admin/Super Admin)
+  if (
+    user.role !== UserRole.ADMIN &&
+    user.role !== UserRole.SUPER_ADMIN &&
+    listing.guideId !== user.id
+  ) {
     throw new ApiError(
       httpStatus.FORBIDDEN,
       "You can only update your own listing!"
@@ -562,9 +617,23 @@ const updateListing = async (id: string, req: any, user: IAuthUser) => {
     req.body.longitude = Number(req.body.longitude);
   }
 
+  const allowedUpdate: Prisma.ListingUpdateInput = {};
+  if (req.body.title !== undefined) allowedUpdate.title = req.body.title;
+  if (req.body.description !== undefined) allowedUpdate.description = req.body.description;
+  if (req.body.location !== undefined) allowedUpdate.location = req.body.location;
+  if (req.body.latitude !== undefined) allowedUpdate.latitude = req.body.latitude;
+  if (req.body.longitude !== undefined) allowedUpdate.longitude = req.body.longitude;
+  if (req.body.price !== undefined) allowedUpdate.price = req.body.price;
+  if (req.body.duration !== undefined) allowedUpdate.duration = req.body.duration;
+  if (req.body.maxGroupSize !== undefined) allowedUpdate.maxGroupSize = req.body.maxGroupSize;
+  if (req.body.category !== undefined) allowedUpdate.category = req.body.category;
+  if (req.body.languages !== undefined) allowedUpdate.languages = req.body.languages;
+  if (req.body.meetingPoint !== undefined) allowedUpdate.meetingPoint = req.body.meetingPoint;
+  if (req.body.images !== undefined) allowedUpdate.images = req.body.images;
+
   const result = await prisma.listing.update({
     where: { id },
-    data: req.body,
+    data: allowedUpdate,
     include: {
       guide: {
         select: {
@@ -617,13 +686,12 @@ const getLanguages = async () => {
   return listingLanguages;
 };
 
-// 8. Get Map Data
-const getMapData = async (params: any) => {
+// 8. Get Map Data (Active listings with real coordinates)
+const getMapData = async (_params: any) => {
   const whereConditions: Prisma.ListingWhereInput = {
+    status: "ACTIVE",
     latitude: { not: null },
     longitude: { not: null },
-    // Potentially add filters for geographical bounds from params
-    // e.g., northEastLat, northEastLng, southWestLat, southWestLng
   };
 
   const result = await prisma.listing.findMany({
@@ -656,9 +724,17 @@ const updateListingStatus = async (
 ) => {
   const listing = await prisma.listing.findUniqueOrThrow({ where: { id } });
 
-  // Authorization checking
-  if (user && user.role === UserRole.GUIDE && listing.guideId !== user.id) {
-    throw new ApiError(httpStatus.FORBIDDEN, "You can only update your own listings!");
+  // Authorization checking: Guides cannot unblock admin-blocked listings
+  if (user && user.role === UserRole.GUIDE) {
+    if (listing.guideId !== user.id) {
+      throw new ApiError(httpStatus.FORBIDDEN, "You can only update your own listings!");
+    }
+    if (listing.status === "BLOCKED" && status === "ACTIVE") {
+      throw new ApiError(
+        httpStatus.FORBIDDEN,
+        "Only administrators can reactivate a blocked listing!"
+      );
+    }
   }
 
   // @ts-ignore

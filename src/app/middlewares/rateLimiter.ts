@@ -1,16 +1,29 @@
-import rateLimit from "express-rate-limit";
+import { rateLimit } from "express-rate-limit";
+import envVars from "../../config/env";
+
+const isTest = () => envVars.NODE_ENV === "test";
 
 export const apiLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000, // 15 minutes
-    max: 100, // Limit each IP to 100 requests per windowMs
+  windowMs: 15 * 60 * 1000,
+  max: 300,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: () => isTest(),
+  message: {
+    success: false,
     message: "Too many requests from this IP, please try again later.",
-    standardHeaders: true,
-    legacyHeaders: false,
+  },
 });
 
 export const authLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: 5, // Limit login attempts
-    message: "Too many login attempts, please try again later.",
-    skipSuccessfulRequests: true,
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  skipSuccessfulRequests: true,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: () => isTest(),
+  message: {
+    success: false,
+    message: "Too many authentication attempts, please try again later.",
+  },
 });

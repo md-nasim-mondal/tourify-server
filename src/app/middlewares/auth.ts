@@ -1,27 +1,26 @@
 import httpStatus from "http-status";
 import { NextFunction, Request, Response } from "express";
+import { UserStatus } from "@prisma/client";
+import type { Secret } from "jsonwebtoken";
 import { jwtHelpers } from "../../helpers/jwtHelpers";
 import ApiError from "../errors/ApiError";
 import envVars from "../../config/env";
-import type { Secret } from "jsonwebtoken";
+import { prisma } from "../../shared/prisma";
 
 const auth = (...roles: string[]) => {
   return async (
     req: Request & { user?: any },
-    res: Response,
+    _res: Response,
     next: NextFunction
   ) => {
     try {
-      let token = await req.cookies.accessToken;
+      let token = req.cookies?.accessToken as string | undefined;
 
       if (!token && req.headers.authorization) {
-        // Extract token from "Bearer <token>"
         const authHeader = req.headers.authorization;
-        if (authHeader.startsWith("Bearer ")) {
-          token = authHeader.slice(7);
-        } else {
-          token = authHeader;
-        }
+        token = authHeader.startsWith("Bearer ")
+          ? authHeader.slice(7).trim()
+          : authHeader.trim();
       }
 
       if (!token) {
@@ -33,9 +32,41 @@ const auth = (...roles: string[]) => {
         envVars.jwt.JWT_SECRET as Secret
       );
 
-      req.user = verifiedUser;
+      const dbUser = await prisma.user.findUnique({
+        where: { id: verifiedUser.id },
+        select: {
+          id: true,
+          email: true,
+          role: true,
+          status: true,
+          tokenVersion: true,
+        },
+      });
 
-      if (roles.length && !roles.includes(verifiedUser.role)) {
+      if (!dbUser || dbUser.status !== UserStatus.ACTIVE) {
+        throw new ApiError(
+          httpStatus.UNAUTHORIZED,
+          "Account is inactive or not found!"
+        );
+      }
+
+      if (
+        typeof verifiedUser.tv === "number" &&
+        dbUser.tokenVersion !== verifiedUser.tv
+      ) {
+        throw new ApiError(
+          httpStatus.UNAUTHORIZED,
+          "Session has been invalidated. Please login again."
+        );
+      }
+
+      req.user = {
+        id: dbUser.id,
+        email: dbUser.email,
+        role: dbUser.role,
+      };
+
+      if (roles.length && !roles.includes(dbUser.role)) {
         throw new ApiError(httpStatus.FORBIDDEN, "Forbidden access!");
       }
 

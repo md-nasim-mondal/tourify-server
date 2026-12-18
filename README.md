@@ -1,249 +1,92 @@
-# Tourify Server - Express.js Backend
+# Tourify Server — Travel Marketplace & Booking Engine API
 
-Production-ready Node.js/Express backend for the Tourify platform. Provides RESTful APIs for tour management, bookings, payments, and user management.
+Production-minded Express + TypeScript + PostgreSQL + Prisma backend for **Tourify**, built with security-first authentication, transaction-safe booking holds, idempotent Stripe Checkout webhooks, role-based access control, and a grounded trip planner.
 
-**Live API**: [Your Render/Railway URL]  
-**API Documentation**: See below
+## Implemented Capabilities
 
----
+- **Authentication & Security:**
+  - HTTP-only `accessToken` + rotating `refreshToken` cookies with reuse detection (`RefreshToken` table + `tokenVersion`) and `/api/v1/auth/logout`.
+  - Single-use SHA-256 hashed `VerificationToken` records for email verification and password reset.
+  - Strict Zod request & environment validation, Helmet, allowlist CORS, rate limiting, and `AuditLog` tracking.
+  - Role-based access control (`TOURIST`, `GUIDE`, `ADMIN`, `SUPER_ADMIN`) with ownership/IDOR checks and mass-assignment protection.
+- **Marketplace & Discovery:**
+  - Curated `Destination` pages (`/api/v1/destinations`, `/destinations/:slug`).
+  - `Listing` search, filtering, map coordinates (`/listings/map-data`), and guide verification/moderation workflows.
+  - User `WishlistItem` persistence (`/api/v1/wishlist`) and public support intake (`/api/v1/support/contact`).
+- **Atomic Booking & Stripe Payment Lifecycle:**
+  - PostgreSQL `$transaction` + `SELECT ... FOR UPDATE` row locking prevents overbooking under concurrent requests.
+  - 15-minute `holdExpiresAt` reservation window; expired `PENDING` bookings automatically release capacity (`EXPIRED`).
+  - Server-side price computation (`listing.price * travelersCount`) when creating Stripe Checkout Sessions.
+  - Raw-body Stripe webhook signature verification + idempotent `PaymentEvent` tracking (`checkout.session.completed`, `checkout.session.expired`, `payment_intent.payment_failed`, `charge.refunded`).
+  - Admin payout release and Stripe refund processing (`POST /api/v1/payments/:paymentId/refund`).
+- **Grounded AI Trip Planner (`POST /api/v1/ai/plan-trip`):**
+  - Strictly grounded in active database `Listing` records (never fabricates tours or pricing) with a deterministic rule-based fallback when no LLM API key is configured.
+- **API Documentation:** OpenAPI 3.0 JSON available at `GET /api/docs.json`.
 
-## 🎯 Core Features
+## Architecture Overview
 
-✅ **User Authentication & Authorization**
+```mermaid
+flowchart LR
+  Client["Next.js 16 Client (SSR + Server Actions)"] -->|"HTTPS + HTTP-only Cookies"| API["Express 5 API (/api/v1)"]
+  API -->|"Zod + JWT + RBAC"| Services["Domain Services"]
+  Services -->|"Prisma + SELECT FOR UPDATE"| PG[("PostgreSQL 16")]
+  Services -->|"Checkout + Refunds"| Stripe["Stripe API"]
+  Stripe -->|"Signed Raw Webhook"| Webhook["/payments/stripe/webhook"]
+  Webhook -->|"Idempotent PaymentEvent"| PG
+  Services -->|"Grounded Prompts / Fallback"| AI["AI / Deterministic Planner"]
+```
 
-- Secure registration and login (Tourist/Guide/Admin)
-- JWT-based authentication
-- Email verification before login
-- Password reset via email
-- Role-based access control
+## Database Entity Relationships
 
-✅ **User Profile Management (CRUD)**
+```mermaid
+erDiagram
+  User ||--o{ Listing : guides
+  User ||--o{ Booking : books
+  User ||--o{ RefreshToken : owns
+  User ||--o{ WishlistItem : saves
+  Destination ||--o{ Listing : contains
+  Listing ||--o{ Booking : receives
+  Listing ||--o{ Review : has
+  Booking ||--o| Payment : settles
+  Payment ||--o{ PaymentEvent : logs
+  User ||--o{ Availability : sets
+```
 
-- Create, read, update, delete profiles
-- Role-specific fields (expertise, languages, daily rates)
-- Profile picture uploads via Cloudinary
-- Bio and contact information
+## Local Development Setup
 
-✅ **Tour Listing Management (CRUD)**
+1. Copy `.env.example` to `.env` and configure local PostgreSQL (`DATABASE_URL`, `DIRECT_URL`), `JWT_SECRET`, `JWT_REFRESH_SECRET`, and optional Stripe/OpenAI keys.
+2. Install dependencies and run migrations:
+   ```bash
+   npm ci
+   npx prisma generate
+   npx prisma migrate deploy
+   npm run seed:demo
+   ```
+3. Run development server:
+   ```bash
+   npm run dev
+   ```
 
-- Guides can create/edit/delete tour listings
-- Rich descriptions and itineraries
-- Image upload support (multiple photos)
-- Pricing and availability settings
-- Meeting point and group size configuration
-
-✅ **Search & Filtering System**
-
-- Filter by destination/city
-- Filter by category (Food, History, Adventure, Art, Nightlife, Shopping)
-- Filter by language, price range
-- Pagination support
-- Sort by date, rating, price
-
-✅ **Booking System**
-
-- Request-based booking flow
-- Date/time selection
-- Real-time booking status updates (Pending, Confirmed, Completed, Cancelled)
-- Booking history tracking
-
-✅ **Review & Rating System**
-
-- Post-tour reviews and ratings (1-5 stars)
-- Photo reviews support
-- Guide rating calculations
-- Helpful review sorting
-
-✅ **Payment Integration**
-
-- Stripe integration (credit/debit cards)
-- SSLCommerz integration (local payments)
-- Secure payment processing
-- Webhook verification
-- Payment history tracking
-
-✅ **Admin Management APIs**
-
-- User management (view, edit, deactivate)
-- Listing moderation and oversight
-- Booking management
-- Payment analytics and tracking
-- Platform statistics
-
-✅ **Global Error Handling**
-
-- Centralized error handling middleware
-- Graceful error responses
-- Request logging for debugging
-- No stack traces in production
-
----
-
-## 🛠️ Technology Stack
-
-- **Backend Framework:** Node.js, Express.js 5
-- **Database:** PostgreSQL with Prisma ORM
-- **Authentication:** JWT (jsonwebtoken)
-- **Password Hashing:** bcryptjs
-- **Validation:** Zod
-- **Email:** Nodemailer
-- **File Storage:** Cloudinary
-- **Payments:** Stripe, SSLCommerz
-- **Rate Limiting:** express-rate-limit
-- **CORS:** Enabled
-- **Environment:** dotenv
-- **Security:** `bcryptjs` for password hashing, `cors`, `express-rate-limit`
-- **Cloud Storage:** Cloudinary for image uploads
-- **Email Service:** Nodemailer for email verification and password resets
-- **Payment Gateway:** Stripe, SSLCommerz (placeholder)
-- **Others:** Any other required npm packages will be listed in `package.json`.
-
----
-
-## Setup & Usage
-
-### Prerequisites
-
-- Node.js (v18 or later)
-- PostgreSQL
-- npm or yarn
-
-### 1. Clone the Repository
+## Verification Commands
 
 ```bash
-git clone <repository-url>
-cd tourify-server
+npx tsc --noEmit
+npm run lint
+npm run build
+npm test
 ```
 
-### 2. Install Dependencies
+Vitest integration tests execute against a real PostgreSQL test database (`tests/milestone1.auth-security.test.ts`, `tests/milestone2.marketplace.test.ts`, `tests/milestone3.booking-payment.test.ts`, `tests/milestone4-5.dashboard-ai.test.ts`).
 
-```bash
-npm install
-```
+## Local PostgreSQL & Demo Environment Notes
 
-### 3. Set Up Environment Variables
-
-Create a `.env` file in the root of the `tourify-server` directory and add the following variables. Replace placeholders with your actual values.
-
-```env
-# Node Environment and Port
-NODE_ENV=development
-PORT=5000
-
-# Database
-DATABASE_URL="postgresql://user:password@localhost:5432/tourify_db?schema=public"
-DIRECT_URL="postgresql://user:password@localhost:5432/tourify_db?schema=public" # Required for Supabase/Prisma migrations
-
-# Cloudinary (for image uploads)
-CLOUDINARY_CLOUD_NAME=<Your Cloudinary Cloud Name>
-CLOUDINARY_API_KEY=<Your Cloudinary API Key>
-CLOUDINARY_API_SECRET=<Your Cloudinary API Secret>
-
-# AI Suggestion (e.g., OpenRouter, if used)
-OPEN_ROUTER_API_KEY=<Your OpenAI or OpenRouter API Key>
-
-# Stripe Payment Gateway
-STRIPE_SECRET_KEY=<Your Stripe Secret Key>
-STRIPE_WEBHOOK_SECRET=<Your Stripe Webhook Secret>
-
-# URLs
-CLIENT_URL=<Your Frontend URL, e.g., http://localhost:3000 or https://tourify-client.vercel.app>
-SERVER_URL=<Your Backend URL, e.g., http://localhost:5000 or https://tourify-server.onrender.com>
-
-# Nodemailer for email sending
-EMAIL_SENDER_EMAIL=<Your Email Address>
-EMAIL_SENDER_APP_PASS=<Your Email App Password>
-SMTP_HOST=smtp.gmail.com # or your SMTP host
-SMTP_PORT=465 # or your SMTP port
-SMTP_USER=<Your Email Address>
-SMTP_PASS=<Your Email App Password>
-SMTP_FROM=<Your Email Address>
-
-# JWT Secrets and Expiration
-JWT_SECRET=<Your JWT Secret Key>
-ACCESS_TOKEN_EXPIRES_IN="1h"
-REFRESH_TOKEN_SECRET=<Your Refresh Token Secret Key>
-REFRESH_TOKEN_EXPIRES_IN="90d"
-RESET_PASS_SECRET=<Your Reset Password Secret Key>
-RESET_PASS_TOKEN_EXPIRES_IN="5m"
-
-# Reset password frontend link
-RESET_PASS_LINK=<Your Frontend Reset Password Link, e.g., http://localhost:3000/reset-password>
-
-# Bcrypt Salt Rounds
-SALT_ROUND=12
-
-# Admin Credentials for Seeding
-ADMIN_EMAIL="admin@tourify.com"
-ADMIN_PASSWORD="super.secret.password"
-
-# SSLCommerz (if used)
-STORE_ID="<Your SSLCommerz Store ID>"
-STORE_PASS="<Your SSLCommerz Store Password>"
-SSL_PAYMENT_API="https://sandbox.sslcommerz.com/gwprocess/v3/api.php" # Or production URL
-SSL_VALIDATION_API="https://sandbox.sslcommerz.com/validator/api/validationserverAPI.php"
-IPN_URL="http://localhost:5000/api/v1/payment/validate-payment" # Your server's IPN endpoint
-
-SUCCESS_URL="http://localhost:3000/payment/success"
-FAIL_URL="http://localhost:3000/payment/fail"
-CANCEL_URL="http://localhost:3000/payment/cancel"
-```
-
-### 4. Run Prisma Migrations
-
-Ensure your PostgreSQL database is running and accessible.
-
-```bash
-npx prisma migrate dev --name init
-```
-
-(If you already have migrations, adjust the command or use `npx prisma migrate deploy` in production.)
-
-### 5. Seed the Database (Optional but Recommended)
-
-To create an initial admin user:
-
-```bash
-npm run seed
-```
-
-### 6. Run the Development Server
-
-```bash
-npm run dev
-```
-
-The server will be running at [http://localhost:5000](http://localhost:5000).
-
-## 🚀 Deployment Guide (Render + Supabase)
-
-### 1. Database Setup (Supabase)
-1.  Create a project on Supabase.
-2.  Go to **Project Settings** -> **Database** -> **Connection String** -> **Poolers**.
-3.  Copy the **Transaction URL** (Port 6543) -> Use this as `DATABASE_URL`.
-4.  Copy the **Session URL** (Port 5432) -> Use this as `DIRECT_URL`.
-
-### 2. Backend Setup (Render)
-1.  Create a **Web Service** on Render connected to your repo.
-2.  **Build Command:** `bash render-build.sh`
-3.  **Start Command:** `npm run start`
-4.  **Environment Variables:** Add all variables from `.env.example`.
-    *   **CRITICAL:** Set `SERVER_URL` to your Render service URL (e.g., `https://tourify-server.onrender.com`).
-    *   Set `NODE_ENV` to `production`.
-
-### 3. Self-Ping Mechanism
-This server includes a self-ping mechanism to prevent Render from sleeping and to keep the Supabase connection active.
-*   It pings `${SERVER_URL}/api/v1/listings?limit=1` every 9 minutes.
-*   Ensure `SERVER_URL` is set correctly in Render environment variables.
-
----
-
-## API Endpoints
-
-(Add details about your API endpoints here, e.g., `/api/v1/auth/login`, `/api/v1/users`, `/api/v1/listings`, etc.)
-
----
-
-## Video Explanation
-
-[Your Video Explanation Link]
+- **Persistent PostgreSQL 16 Instance:** Runs on port `5433` with data stored under `/home/nasim/.local/share/tourify-pg/data` (socket `/home/nasim/.local/share/tourify-pg/run`). Start and stop it safely with:
+  ```bash
+  /usr/lib/postgresql/16/bin/pg_ctl -D /home/nasim/.local/share/tourify-pg/data -l /home/nasim/.local/share/tourify-pg/pg.log start
+  /usr/lib/postgresql/16/bin/pg_ctl -D /home/nasim/.local/share/tourify-pg/data stop
+  ```
+- **Offline Email Safety:** When `NODE_ENV=development`, Brevo email failures are logged to stderr without failing local demo flows; production mode keeps strict email delivery enforcement.
+- **Stripe Test-Mode Webhooks:** For live test-card checkout settlement locally, run:
+  ```bash
+  stripe listen --forward-to localhost:5000/api/v1/payments/stripe/webhook
+  ```

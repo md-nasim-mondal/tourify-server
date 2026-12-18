@@ -1,87 +1,72 @@
 import { Prisma } from "@prisma/client";
 import { NextFunction, Request, Response } from "express";
 import httpStatus from "http-status";
-
-// Sanitize error to prevent exposing sensitive information in production
-const sanitizeError = (error: any) => {
-  // Don't expose Prisma errors in production
-  if (process.env.NODE_ENV === "production" && error.code?.startsWith("P")) {
-    return {
-      message: "Database operation failed",
-      errorDetails: null,
-    };
-  }
-  return error;
-};
+import { MulterError } from "multer";
+import { ZodError } from "zod";
+import envVars from "../../config/env";
 
 const globalErrorHandler = (
   err: any,
-  req: Request,
+  _req: Request,
   res: Response,
   _next: NextFunction
 ) => {
   let statusCode: number = err?.statusCode || httpStatus.INTERNAL_SERVER_ERROR;
-  const success = false;
-  let message = err.message || "Something went wrong!";
-  let error = err;
+  let message: string = err?.message || "Something went wrong!";
+  let errorDetails: unknown = undefined;
 
-  if (err instanceof Prisma.PrismaClientKnownRequestError) {
+  if (err instanceof ZodError) {
+    statusCode = httpStatus.BAD_REQUEST;
+    message = "Validation failed";
+    errorDetails = err.issues.map((issue) => ({
+      path: issue.path.join("."),
+      message: issue.message,
+    }));
+  } else if (err instanceof MulterError) {
+    statusCode = httpStatus.BAD_REQUEST;
+    message = err.message || "File upload error";
+  } else if (err instanceof Prisma.PrismaClientKnownRequestError) {
     if (err.code === "P2002") {
-      message = "Duplicate key error!";
-      error = err.meta;
       statusCode = httpStatus.CONFLICT;
-    }
-
-    if (err.code === "P1000") {
-      message = "Authentication failed against database server";
-      error = err?.meta;
-      statusCode = httpStatus.BAD_GATEWAY;
-    }
-
-    if (err.code === "P2003") {
-      message = "Foreign key constraint failed!";
-      error = err?.meta;
+      message = "Duplicate record already exists";
+    } else if (err.code === "P2003") {
       statusCode = httpStatus.BAD_REQUEST;
+      message = "Invalid reference constraint";
+    } else if (err.code === "P2025") {
+      statusCode = httpStatus.NOT_FOUND;
+      message = "Record not found";
+    } else if (err.code === "P1000") {
+      statusCode = httpStatus.BAD_GATEWAY;
+      message = "Database authentication failed";
+    } else {
+      statusCode = httpStatus.BAD_REQUEST;
+      message = "Database operation failed";
     }
   } else if (err instanceof Prisma.PrismaClientValidationError) {
-    message = "Validation Error!!";
-    error = err.message;
     statusCode = httpStatus.BAD_REQUEST;
-  } else if (err instanceof Prisma.PrismaClientUnknownRequestError) {
-    message = "Unknown Prisma error occurred!!";
-    error = err.message;
-  } else if (err instanceof Prisma.PrismaClientInitializationError) {
-    message = "Prisma client failed to initialized!!";
-    error = err.message;
-  } else if (err.name === "TokenExpiredError") {
+    message = "Invalid database query";
+  } else if (err?.name === "TokenExpiredError") {
+    statusCode = httpStatus.UNAUTHORIZED;
     message = "Token expired!";
-    error = err.message;
+  } else if (err?.name === "JsonWebTokenError") {
     statusCode = httpStatus.UNAUTHORIZED;
-  } else if (err.name === "JsonWebTokenError") {
     message = "Invalid token!";
-    error = err.message;
-    statusCode = httpStatus.UNAUTHORIZED;
+  } else if (statusCode === httpStatus.INTERNAL_SERVER_ERROR && envVars.NODE_ENV === "production") {
+    message = "Internal server error";
   }
 
-  // ? update for production
-  // if (err instanceof Prisma.PrismaClientValidationError) {
-  //   message = "Validation Error";
-  //   error = err.message;
-  // } else if (err instanceof Prisma.PrismaClientKnownRequestError) {
-  //   if (err.code === "P2002") {
-  //     message = "Duplicate Key error";
-  //     error = err.meta;
-  //   }
-  // }
-
-  // Sanitize error before sending response
-  const sanitizedError = sanitizeError(error);
-
-  res.status(statusCode).json({
-    success,
+  const responseBody: Record<string, unknown> = {
+    success: false,
     message,
-    error: sanitizedError,
-  });
+  };
+
+  if (errorDetails !== undefined) {
+    responseBody.error = { issues: errorDetails };
+  } else if (envVars.NODE_ENV !== "production" && statusCode >= 500) {
+    responseBody.error = { name: err?.name, message: err?.message };
+  }
+
+  res.status(statusCode).json(responseBody);
 };
 
 export default globalErrorHandler;

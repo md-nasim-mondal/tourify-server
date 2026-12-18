@@ -25,6 +25,7 @@ enum BookingStatus {
   CONFIRMED
   CANCELLED
   COMPLETED
+  EXPIRED
 }
 
 enum PaymentStatus {
@@ -37,4 +38,16 @@ enum PaymentStatus {
 enum ListingStatus {
   ACTIVE
   BLOCKED
+}
+
+enum VerificationTokenType {
+  EMAIL_VERIFY
+  PASSWORD_RESET
+}
+
+enum GuideVerificationStatus {
+  UNVERIFIED
+  PENDING
+  VERIFIED
+  REJECTED
 }

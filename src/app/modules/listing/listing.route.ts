@@ -16,17 +16,17 @@ router.get(
   ListingController.getMyCreateListings
 );
 
-// Get Single Listing (Public)
-router.get("/:id", ListingController.getSingleListing);
-
 // Get Categories (Public)
 router.get("/categories/list", ListingController.getCategories);
 
 // Get Languages (Public)
 router.get("/languages/list", ListingController.getLanguages);
 
-// Get Map Data (Public)
+// Get Map Data (Public) - MUST be before /:id
 router.get("/map-data", ListingController.getMapData);
+
+// Get Single Listing (Public)
+router.get("/:id", ListingController.getSingleListing);
 
 // Create Listing (Only Guide can create) - Handles Multiple Images
 router.post(

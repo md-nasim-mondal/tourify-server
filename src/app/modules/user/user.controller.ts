@@ -41,7 +41,7 @@ const getAllUsers = catchAsync(async (req: Request, res: Response) => {
 });
 
 const getSingleUser = catchAsync(async (req: Request, res: Response) => {
-  const { id } = req.params;
+  const id = req.params.id as string;
   if (!id) {
     throw new Error("User ID is required");
   }
@@ -55,7 +55,7 @@ const getSingleUser = catchAsync(async (req: Request, res: Response) => {
 });
 
 const getPublicUser = catchAsync(async (req: Request, res: Response) => {
-  const { id } = req.params;
+  const id = req.params.id as string;
   if (!id) {
     throw new Error("User ID is required");
   }
@@ -92,19 +92,21 @@ const updateMyProfile = catchAsync(
   }
 );
 
-const updateUser = catchAsync(async (req: Request, res: Response) => {
-  const { id } = req.params;
-  if (!id) {
-    throw new Error("User ID is required");
+const updateUser = catchAsync(
+  async (req: Request & { user?: any }, res: Response) => {
+    const id = req.params.id as string;
+    if (!id) {
+      throw new Error("User ID is required");
+    }
+    const result = await UserService.updateUser(id, req, req.user as IAuthUser);
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: "User updated successfully!",
+      data: result,
+    });
   }
-  const result = await UserService.updateUser(id, req);
-  sendResponse(res, {
-    statusCode: httpStatus.OK,
-    success: true,
-    message: "User updated successfully!",
-    data: result,
-  });
-});
+);
 
 
 const changeUserStatus = catchAsync(
@@ -141,27 +143,81 @@ const changeUserRole = catchAsync(
   }
 );
 
-const softDeleteUser = catchAsync(async (req: Request, res: Response) => {
-  const { id } = req.params;
-  const result = await UserService.softDeleteUser(id as string);
+const softDeleteUser = catchAsync(
+  async (req: Request & { user?: any }, res: Response) => {
+    const { id } = req.params;
+    const result = await UserService.softDeleteUser(
+      id as string,
+      req.user as IAuthUser
+    );
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: "User soft deleted successfully!",
+      data: result,
+    });
+  }
+);
+
+const hardDeleteUser = catchAsync(
+  async (req: Request & { user?: any }, res: Response) => {
+    const { id } = req.params;
+    const result = await UserService.hardDeleteUser(
+      id as string,
+      req.user as IAuthUser
+    );
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: "User hard deleted successfully!",
+      data: result,
+    });
+  }
+);
+
+const getPublicGuides = catchAsync(async (req: Request, res: Response) => {
+  const limit = Number(req.query.limit) || 12;
+  const result = await UserService.getPublicGuides(limit);
   sendResponse(res, {
     statusCode: httpStatus.OK,
     success: true,
-    message: "User soft deleted successfully!",
+    message: "Guides retrieved successfully!",
     data: result,
   });
 });
 
-const hardDeleteUser = catchAsync(async (req: Request, res: Response) => {
-  const { id } = req.params;
-  const result = await UserService.hardDeleteUser(id as string);
-  sendResponse(res, {
-    statusCode: httpStatus.OK,
-    success: true,
-    message: "User hard deleted successfully!",
-    data: result,
-  });
-});
+const requestGuideVerification = catchAsync(
+  async (req: Request & { user?: any }, res: Response) => {
+    const result = await UserService.requestGuideVerification(
+      req.user as IAuthUser,
+      req.body.note
+    );
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: "Verification request submitted!",
+      data: result,
+    });
+  }
+);
+
+const verifyGuide = catchAsync(
+  async (req: Request & { user?: any }, res: Response) => {
+    const { id } = req.params;
+    const result = await UserService.verifyGuide(
+      id as string,
+      req.body.status,
+      req.body.note,
+      req.user as IAuthUser
+    );
+    sendResponse(res, {
+      statusCode: httpStatus.OK,
+      success: true,
+      message: "Guide verification status updated!",
+      data: result,
+    });
+  }
+);
 
 export const UserController = {
   createAdmin,
@@ -169,6 +225,9 @@ export const UserController = {
   getAllUsers,
   getSingleUser,
   getPublicUser,
+  getPublicGuides,
+  requestGuideVerification,
+  verifyGuide,
   getMyProfile,
   updateMyProfile,
   updateUser,

@@ -1,9 +1,12 @@
 model Booking {
-  id         String        @id @default(uuid())
-  date       DateTime
-  status     BookingStatus @default(PENDING)
-  groupSize  Int           @default(1)
-  totalPrice Float?
+  id                 String        @id @default(uuid())
+  date               DateTime
+  status             BookingStatus @default(PENDING)
+  groupSize          Int           @default(1)
+  totalPrice         Float?
+  holdExpiresAt      DateTime?
+  cancelledBy        String?
+  cancellationReason String?
 
   // Relations
   touristId String
@@ -18,5 +21,8 @@ model Booking {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
+  @@index([touristId, status])
+  @@index([listingId, date, status])
+  @@index([status, holdExpiresAt])
   @@map("bookings")
 }

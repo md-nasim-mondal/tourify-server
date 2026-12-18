@@ -48,6 +48,9 @@ router.get(
   UserController.getMyProfile
 );
 
+// Public: List active guides with real stats
+router.get("/guides", UserController.getPublicGuides);
+
 // Get Single User (Admin / Super Admin)
 router.get(
   "/:id",
@@ -55,10 +58,23 @@ router.get(
   UserController.getSingleUser
 );
 
-// Public: Get user basic profile by id
-router.get(
-  "/public/:id",
-  UserController.getPublicUser
+// Public: Get user basic profile by id (with hosted tours & received reviews)
+router.get("/public/:id", UserController.getPublicUser);
+
+// Guide requests verification
+router.patch(
+  "/request-guide-verification",
+  auth(UserRole.GUIDE),
+  validateRequest(UserValidation.requestGuideVerificationValidation),
+  UserController.requestGuideVerification
+);
+
+// Admin verifies or rejects guide
+router.patch(
+  "/:id/verify-guide",
+  auth(UserRole.SUPER_ADMIN, UserRole.ADMIN),
+  validateRequest(UserValidation.verifyGuideValidation),
+  UserController.verifyGuide
 );
 
 

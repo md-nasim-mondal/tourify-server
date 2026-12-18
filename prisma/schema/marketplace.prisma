@@ -1,0 +1,30 @@
+model Destination {
+  id          String    @id @default(uuid())
+  name        String
+  slug        String    @unique
+  country     String
+  description String
+  coverImage  String
+  latitude    Float
+  longitude   Float
+  isFeatured  Boolean   @default(true)
+  listings    Listing[]
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([country, isFeatured])
+  @@map("destinations")
+}
+
+model WishlistItem {
+  id        String   @id @default(uuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  listingId String
+  listing   Listing  @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@unique([userId, listingId])
+  @@index([userId])
+  @@map("wishlist_items")
+}

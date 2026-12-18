@@ -7,17 +7,21 @@ model User {
   needPasswordChange Boolean    @default(false)
   status             UserStatus @default(ACTIVE)
   isVerified         Boolean    @default(false)
+  tokenVersion       Int        @default(0)
   photo              String?
   bio                String?
   contactNo          String?
   address            String?
   gender             Gender?
   
-  // Guide Specific Fields (নতুন যোগ করা)
-  expertise          String[]     @default([])     // ["History", "Food", "Adventure"]
-  languagesSpoken    String[]     @default([])     // ["English", "Spanish", "Bengali"]
-  dailyRate          Float?        // Guide এর daily charge
-  travelPreferences  String[]     @default([])     // ["Budget", "Luxury", "Family Friendly"]
+  // Guide Specific Fields
+  expertise               String[]                @default([])
+  languagesSpoken         String[]                @default([])
+  dailyRate               Float?
+  travelPreferences       String[]                @default([])
+  guideVerificationStatus GuideVerificationStatus @default(UNVERIFIED)
+  guideVerificationNote   String?
+  verifiedAt              DateTime?
 
   createdAt          DateTime   @default(now())
   updatedAt          DateTime   @updatedAt
@@ -28,6 +32,11 @@ model User {
   reviews            Review[]
   userBadges         UserBadge[]
   availabilities     Availability[]
+  refreshTokens      RefreshToken[]
+  verificationTokens VerificationToken[]
+  auditLogs          AuditLog[]
+  wishlists          WishlistItem[]
 
+  @@index([role, status])
   @@map("users")
 }
