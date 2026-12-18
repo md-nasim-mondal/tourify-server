@@ -30,7 +30,8 @@ jobs:
       DATABASE_URL: postgresql://tourify:tourify_test_password@localhost:5432/tourify_test
       DIRECT_URL: postgresql://tourify:tourify_test_password@localhost:5432/tourify_test
       JWT_SECRET: ci-test-jwt-secret-key-minimum-32-chars
-      JWT_REFRESH_SECRET: ci-test-refresh-secret-key-minimum-32-chars
+      REFRESH_TOKEN_SECRET: ci-test-refresh-secret-key-minimum-32-chars
+      RESET_PASS_SECRET: ci-test-reset-secret-key-minimum-32-chars
       CLIENT_URL: http://localhost:3000
 
     steps:

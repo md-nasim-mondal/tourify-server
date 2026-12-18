@@ -56,8 +56,7 @@ export const seedDemoMarketplace = async () => {
         verifiedAt: new Date(),
         address: "Lisbon, Portugal",
         bio: "Culinary storyteller & street photographer sharing Alfama's hidden tascas, azulejo workshops, and Atlantic viewpoints.",
-        photo:
-          "https://images.unsplash.com/photo-1494790108755-2616b612b786?w=400&auto=format&fit=crop",
+        photo: "/default-avatar.png",
         expertise: ["Food", "Photography", "Art"],
         languagesSpoken: ["English", "Spanish", "French"],
         dailyRate: 120,
