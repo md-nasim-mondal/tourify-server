@@ -1,6 +1,8 @@
 import axios from "axios";
 import envVars from "../../config/env";
 
+let devWarningLogged = false;
+
 const emailSender = async (
   email: string,
   html: string,
@@ -33,11 +35,14 @@ const emailSender = async (
     );
   } catch (err) {
     if (envVars.NODE_ENV === "development") {
-      process.stderr.write(
-        `[DEV emailSender] Brevo delivery skipped: ${
-          err instanceof Error ? err.message : "unknown error"
-        }\n`
-      );
+      if (!devWarningLogged) {
+        devWarningLogged = true;
+        process.stderr.write(
+          `[DEV emailSender] Brevo delivery skipped: ${
+            err instanceof Error ? err.message : "unknown error"
+          }\n`
+        );
+      }
       return true;
     }
     throw err;

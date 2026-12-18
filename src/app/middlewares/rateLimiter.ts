@@ -1,4 +1,4 @@
-import rateLimit from "express-rate-limit";
+import { rateLimit } from "express-rate-limit";
 import envVars from "../../config/env";
 
 const isTest = () => envVars.NODE_ENV === "test";
