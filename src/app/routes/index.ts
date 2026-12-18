@@ -11,6 +11,7 @@ import { BadgeRoutes } from "../modules/badge/badge.route";
 import { DestinationRoutes } from "../modules/destination/destination.route";
 import { WishlistRoutes } from "../modules/wishlist/wishlist.route";
 import { SupportRoutes } from "../modules/support/support.route";
+import { AiRoutes } from "../modules/ai/ai.route";
 
 const router = express.Router();
 
@@ -27,6 +28,7 @@ const moduleRoutes = [
   { path: "/availabilities", route: AvailabilityRoutes },
   { path: "/badges", route: BadgeRoutes },
   { path: "/support", route: SupportRoutes },
+  { path: "/ai", route: AiRoutes },
 ];
 
 moduleRoutes.forEach((route) => router.use(route.path, route.route));

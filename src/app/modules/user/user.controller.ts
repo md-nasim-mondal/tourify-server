@@ -41,7 +41,7 @@ const getAllUsers = catchAsync(async (req: Request, res: Response) => {
 });
 
 const getSingleUser = catchAsync(async (req: Request, res: Response) => {
-  const { id } = req.params;
+  const id = req.params.id as string;
   if (!id) {
     throw new Error("User ID is required");
   }
@@ -55,7 +55,7 @@ const getSingleUser = catchAsync(async (req: Request, res: Response) => {
 });
 
 const getPublicUser = catchAsync(async (req: Request, res: Response) => {
-  const { id } = req.params;
+  const id = req.params.id as string;
   if (!id) {
     throw new Error("User ID is required");
   }
@@ -94,7 +94,7 @@ const updateMyProfile = catchAsync(
 
 const updateUser = catchAsync(
   async (req: Request & { user?: any }, res: Response) => {
-    const { id } = req.params;
+    const id = req.params.id as string;
     if (!id) {
       throw new Error("User ID is required");
     }

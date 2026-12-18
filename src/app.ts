@@ -9,6 +9,7 @@ import { apiLimiter } from "./app/middlewares/rateLimiter";
 import { PaymentController } from "./app/modules/payment/payment.controller";
 import envVars from "./config/env";
 import { prisma } from "./shared/prisma";
+import { openApiSpec } from "./docs/openapi";
 
 const app: Application = express();
 
@@ -62,6 +63,11 @@ app.get("/api/v1/health", async (_req: Request, res: Response) => {
       timestamp: new Date().toISOString(),
     });
   }
+});
+
+// OpenAPI Spec
+app.get("/api/docs.json", (_req: Request, res: Response) => {
+  res.status(200).json(openApiSpec);
 });
 
 // Rate-limited Application Routes

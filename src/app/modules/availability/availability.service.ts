@@ -61,6 +61,9 @@ const getMyAvailability = async (options: any, user: IAuthUser) => {
   const { page, limit, skip } = paginationHelper.calculatePagination(options);
 
   const result = await prisma.availability.findMany({
+    where: { guideId: user.id },
+    skip,
+    take: limit,
     orderBy: options.sortBy
       ? { [options.sortBy]: options.sortOrder }
       : [{ date: "asc" }, { startTime: "asc" }],

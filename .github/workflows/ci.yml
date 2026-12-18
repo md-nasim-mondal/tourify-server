@@ -1,0 +1,50 @@
+name: Tourify Server CI
+
+on:
+  push:
+    branches: [main, feat/tourify-rebuild]
+  pull_request:
+    branches: [main, feat/tourify-rebuild]
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: tourify
+          POSTGRES_PASSWORD: tourify_test_password
+          POSTGRES_DB: tourify_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      NODE_ENV: test
+      DATABASE_URL: postgresql://tourify:tourify_test_password@localhost:5432/tourify_test
+      DIRECT_URL: postgresql://tourify:tourify_test_password@localhost:5432/tourify_test
+      JWT_SECRET: ci-test-jwt-secret-key-minimum-32-chars
+      JWT_REFRESH_SECRET: ci-test-refresh-secret-key-minimum-32-chars
+      CLIENT_URL: http://localhost:3000
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - run: npm ci
+      - run: npx prisma generate
+      - run: npx prisma migrate deploy
+      - run: npx tsc --noEmit
+      - run: npm run lint
+      - run: npm run build
+      - run: npm test

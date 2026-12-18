@@ -11,7 +11,7 @@ import emailSender from "../../utils/emailSender";
 
 const getStripeClient = () =>
   new Stripe(envVars.STRIPE_SECRET_KEY || "sk_test_placeholder", {
-    apiVersion: "2025-11-17.clover",
+    apiVersion: "2026-02-25.clover",
   });
 
 // 1. Initiate Payment with Stripe (Owner Tourist only, server-computed price)
