@@ -8,9 +8,7 @@ import { IAuthUser } from "../../interfaces/common";
 import { PaymentService } from "./payment.service";
 
 const getStripeClient = () =>
-  new Stripe(envVars.STRIPE_SECRET_KEY || "sk_test_placeholder", {
-    apiVersion: "2026-02-25.clover",
-  });
+  new Stripe(envVars.STRIPE_SECRET_KEY || "sk_test_placeholder");
 
 const initiateStripePayment = catchAsync(
   async (req: Request & { user?: IAuthUser }, res: Response) => {
