@@ -29,6 +29,7 @@ jobs:
       NODE_ENV: test
       DATABASE_URL: postgresql://tourify:tourify_test_password@localhost:5432/tourify_test
       DIRECT_URL: postgresql://tourify:tourify_test_password@localhost:5432/tourify_test
+      TEST_DATABASE_URL: postgresql://tourify:tourify_test_password@localhost:5432/tourify_test
       JWT_SECRET: ci-test-jwt-secret-key-minimum-32-chars
       REFRESH_TOKEN_SECRET: ci-test-refresh-secret-key-minimum-32-chars
       RESET_PASS_SECRET: ci-test-reset-secret-key-minimum-32-chars
@@ -37,15 +38,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: npm
+          cache: pnpm
 
-      - run: npm ci
-      - run: npx prisma generate
-      - run: npx prisma migrate deploy
-      - run: npx tsc --noEmit
-      - run: npm run lint
-      - run: npm run build
-      - run: npm test
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec prisma generate
+      - run: pnpm exec prisma migrate deploy
+      - run: pnpm exec tsc --noEmit
+      - run: pnpm run lint
+      - run: pnpm run build
+      - run: pnpm test
